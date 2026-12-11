@@ -1,6 +1,7 @@
 import base64
 import io
 import os
+import re
 from pathlib import Path
 
 import discord
@@ -10,6 +11,7 @@ from .agent_skills import load_skills, skill_dirs, skills_prompt
 from .prompt import SYSTEM_PROMPT, build_turn, format_context, format_reply
 from .runtime import AgentError, AgentRuntime, RuntimeConfig
 from .store import Store, StoredMessage
+from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
 OPT_IN_NOTICE = (
     "you're opted in: your messages in this server are now part of Atelier's context "
@@ -85,8 +87,31 @@ async def _is_owner(user) -> bool:
     return await _bot.is_owner(user)
 
 
+def _discord_name(user) -> str:
+    return getattr(user, "global_name", None) or user.name
+
+
+def _clean_content(message: discord.Message) -> str:
+    transformations = {
+        re.escape(f"<#{channel.id}>"): f"#{channel.name}"
+        for channel in message.channel_mentions
+    }
+    for member in message.mentions:
+        name = _discord_name(member)
+        transformations[re.escape(f"<@{member.id}>")] = f"@{name}"
+        transformations[re.escape(f"<@!{member.id}>")] = f"@{name}"
+    if message.guild is not None:
+        for role in message.role_mentions:
+            transformations[re.escape(f"<@&{role.id}>")] = f"@{role.name}"
+    content = message.content
+    if transformations:
+        pattern = re.compile("|".join(transformations))
+        content = pattern.sub(lambda m: transformations.get(re.escape(m.group(0)), ""), content)
+    return discord.utils.escape_mentions(content)
+
+
 def _content_of(message: discord.Message) -> str:
-    content = message.clean_content
+    content = _clean_content(message)
     for attachment in message.attachments:
         content += f" [attachment: {attachment.filename}]"
     return content
@@ -99,7 +124,7 @@ def _stored(message: discord.Message, is_bot: bool = False) -> StoredMessage:
         channel_id=message.channel.id,
         channel_name=getattr(message.channel, "name", None) or "unknown",
         author_id=message.author.id,
-        author_name=getattr(message.author, "display_name", message.author.name),
+        author_name=_discord_name(message.author),
         content=_content_of(message),
         created_at=int(message.created_at.timestamp()),
         is_bot=is_bot,
@@ -165,23 +190,30 @@ async def _run_turn(
         await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
         return
 
+    tz_name = store.get_timezone(author.id)
+    tz_info = resolve_tzinfo(tz_name) if tz_name else None
+    if tz_name and tz_info is None:
+        tz_name = None
+
     seen = store.last_seen(channel.id)
     # The agent's own replies are already in its session history.
     background = [
         m for m in store.messages_after(channel.id, seen, 40)
         if m.id != trigger.id and not m.is_bot
     ]
-    context = format_context(_trim(background, 6000))
+    context = format_context(_trim(background, 6000), tz=tz_info)
     async with channel.typing():
         images = await _read_images(attachments or [])
         turn = build_turn(
-            getattr(author, "display_name", author.name),
+            _discord_name(author),
             author.id,
             getattr(channel, "name", None) or "unknown",
             context,
             prompt,
             len(images),
             reply,
+            user_tz=tz_name,
+            tz=tz_info,
         )
         try:
             answer = await runtime.ask(channel.id, config, turn, images)
@@ -292,7 +324,7 @@ def setup(bot: discord.Bot) -> None:
         reply = ""
         if parent is not None:
             reply = format_reply(
-                getattr(parent.author, "display_name", parent.author.name),
+                _discord_name(parent.author),
                 parent.author.id,
                 _content_of(parent) if parent_ok else None,
                 parent.author.id == _bot.user.id,
@@ -335,8 +367,9 @@ def setup(bot: discord.Bot) -> None:
             await ctx.respond("that image is too big (10 MB max)", ephemeral=True)
             return
         with_image = f" [image: {image.filename}]" if image else ""
+        author_name = _discord_name(ctx.author)
         await ctx.respond(
-            f"**{ctx.author.display_name}** asked: {prompt}{with_image}"[:2000],
+            f"**{author_name}** asked: {prompt}{with_image}"[:2000],
             allowed_mentions=discord.AllowedMentions.none(),
         )
         message = await ctx.interaction.original_response()
@@ -347,7 +380,7 @@ def setup(bot: discord.Bot) -> None:
                 channel_id=message.channel.id,
                 channel_name=getattr(message.channel, "name", None) or "unknown",
                 author_id=ctx.author.id,
-                author_name=ctx.author.display_name,
+                author_name=author_name,
                 content=prompt + with_image,
                 created_at=int(message.created_at.timestamp()),
                 is_bot=False,
@@ -375,14 +408,66 @@ def setup(bot: discord.Bot) -> None:
     async def agent_optout(ctx: discord.ApplicationContext):
         store.set_opt(ctx.author.id, "out")
         await ctx.respond(
-            "you're out. deleted your stored messages and memories. `/agent optin` to come back.",
+            "you're out. deleted your stored messages, memories, and timezone. `/agent optin` to come back.",
             ephemeral=True,
         )
 
     @agent_group.command(name="status", description="Show your Atelier opt status")
     async def agent_status(ctx: discord.ApplicationContext):
+        status = store.opt_status(ctx.author.id) or "not set"
+        tz = store.get_timezone(ctx.author.id)
+        tz_line = f"{tz} ({format_local_now(tz)})" if tz else "not set"
         await ctx.respond(
-            f"your status: {store.opt_status(ctx.author.id) or 'not set'}",
+            f"your status: {status}\nyour timezone: {tz_line}",
+            ephemeral=True,
+        )
+
+    async def timezone_autocomplete(ctx: discord.AutocompleteContext):
+        return suggest_timezones(ctx.value)
+
+    @agent_group.command(name="timezone", description="View, set, or clear your timezone")
+    async def agent_timezone(
+        ctx: discord.ApplicationContext,
+        zone: discord.Option(
+            str,
+            "IANA timezone (e.g. America/New_York), UTC offset (e.g. UTC+2), or 'clear'",
+            autocomplete=timezone_autocomplete,
+            required=False,
+        ),
+    ):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        if zone is None:
+            current = store.get_timezone(ctx.author.id)
+            if not current:
+                await ctx.respond(
+                    "you haven't set a timezone yet. run `/agent timezone` with a zone like "
+                    "`America/New_York`, `Europe/London`, or `UTC+2`.",
+                    ephemeral=True,
+                )
+                return
+            await ctx.respond(
+                f"your timezone is `{current}` ({format_local_now(current)}). "
+                "use `/agent timezone clear` to remove it.",
+                ephemeral=True,
+            )
+            return
+        if zone.strip().lower() in {"clear", "none", "off", "reset", "remove", "unset"}:
+            store.set_timezone(ctx.author.id, None)
+            await ctx.respond("cleared your timezone.", ephemeral=True)
+            return
+        normalized = parse_timezone(zone)
+        if normalized is None:
+            await ctx.respond(
+                f"couldn't recognize `{zone}` as a timezone. try an IANA name like "
+                "`America/New_York` or `Europe/London`, or an offset like `UTC+2`.",
+                ephemeral=True,
+            )
+            return
+        store.set_timezone(ctx.author.id, normalized)
+        await ctx.respond(
+            f"timezone set to `{normalized}` ({format_local_now(normalized)}).",
             ephemeral=True,
         )
 
