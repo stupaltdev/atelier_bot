@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='id', tokenize='unicode61');
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_state (channel_id INTEGER PRIMARY KEY, last_seen_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS user_timezones (
+  user_id INTEGER PRIMARY KEY,
+  timezone TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 """
 
 # External-content FTS5 tables need these to stay in sync with their source table.
@@ -104,6 +109,7 @@ class Store:
             if status == "out":
                 self._db.execute("DELETE FROM messages WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM memories WHERE author_id=?", (user_id,))
+                self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
 
     def add_message(self, m: StoredMessage) -> None:
         with self._lock, self._db:
@@ -166,6 +172,23 @@ class Store:
             else:
                 self._db.execute(
                     "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value)
+                )
+
+    def get_timezone(self, user_id: int) -> str | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT timezone FROM user_timezones WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_timezone(self, user_id: int, timezone: str | None) -> None:
+        with self._lock, self._db:
+            if timezone is None:
+                self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
+            else:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO user_timezones(user_id, timezone, updated_at) VALUES (?, ?, ?)",
+                    (user_id, timezone, int(time.time())),
                 )
 
     def export_jsonl(self, guild_id: int) -> bytes:
