@@ -3,3 +3,6 @@ __pycache__/
 .idea/
 .env
 .venv/
+.crew/
+data/
+atelier_agent/pi/node_modules/

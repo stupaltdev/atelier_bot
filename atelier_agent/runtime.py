@@ -1,0 +1,348 @@
+"""pi --mode rpc runtime: one child process per Discord channel."""
+
+import asyncio
+import json
+import os
+import shutil
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+COMPACT_AT_TOKENS = 100_000
+IDLE_SECONDS = 15 * 60
+TURN_TIMEOUT = 300
+
+# Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
+# -t is the only way to keep the Atelier tools as the active set.
+ATELIER_TOOLS = "web_search,load_skill,remember,forget,recall_memory,search_messages"
+PI_FLAGS = [
+    "--mode",
+    "rpc",
+    "-nbt",
+    "-ne",
+    "-ns",
+    "-np",
+    "-nc",
+    "--no-mcp",
+    "--no-themes",
+    "-t",
+    ATELIER_TOOLS,
+]
+STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY"}
+# Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
+FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
+# Methods whose RPC answer is awaited by the child; everything else is fire and forget.
+UI_METHODS_NEEDING_REPLY = {"select", "confirm", "input", "editor"}
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    provider: str
+    model: str
+    api_key: str
+    exa_api_key: str | None
+    db_path: str
+    data_dir: str
+    system_prompt: str
+    skill_dirs: tuple[str, ...] = ()
+
+
+class AgentError(Exception):
+    """Message is safe to show users: no secrets."""
+
+
+@dataclass
+class _Child:
+    proc: asyncio.subprocess.Process
+    config: RuntimeConfig
+    next_id: int
+    last_used: float
+    stderr_tail: deque
+    stderr_task: asyncio.Task
+    broken: bool = False
+
+
+def _scrub(config: RuntimeConfig, text: str) -> str:
+    for secret in (config.api_key, config.exa_api_key):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _default_pi_bin() -> str:
+    local = Path(__file__).parent / "pi" / "node_modules" / ".bin" / "pi"
+    if local.exists():
+        return str(local)
+    return os.environ.get("ATELIER_PI_BIN") or shutil.which("pi") or "pi"
+
+
+class AgentRuntime:
+    def __init__(self, pi_bin: str | None = None) -> None:
+        self.pi_bin = pi_bin or _default_pi_bin()
+        self._children: dict[int, _Child] = {}
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._configs: dict[int, RuntimeConfig] = {}
+        self._reaper_tasks: set[asyncio.Task] = set()
+
+    @property
+    def tools_path(self) -> str:
+        return str(Path(__file__).parent / "pi" / "atelier-tools.ts")
+
+    def _lock(self, channel_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(channel_id, asyncio.Lock())
+
+    async def ask(
+        self, channel_id: int, config: RuntimeConfig, message: str, images: list[dict] | None = None
+    ) -> str:
+        """images: core ImageContent dicts, {"type": "image", "data": <base64>, "mimeType": ...}; core resizes them."""
+        async with self._lock(channel_id):
+            self._configs[channel_id] = config
+            child = await self._ensure_child(channel_id, config)
+            try:
+                async with asyncio.timeout(TURN_TIMEOUT):
+                    text = await self._prompt(child, message, images)
+            except TimeoutError:
+                await self._stop_child(channel_id)
+                raise AgentError("the agent took too long to answer") from None
+            except AgentError:
+                if child.broken or child.proc.returncode is not None:
+                    await self._stop_child(channel_id)
+                raise
+            child.last_used = time.monotonic()
+            await self._maybe_compact(channel_id, child)
+            return text
+
+    async def reset(self, channel_id: int) -> None:
+        async with self._lock(channel_id):
+            await self._stop_child(channel_id)
+            config = self._configs.get(channel_id)
+            data_dir = config.data_dir if config else os.environ.get("ATELIER_DATA_DIR")
+            if not data_dir:
+                data_dir = str(Path(__file__).resolve().parent.parent / "data")
+            shutil.rmtree(Path(data_dir) / "pi" / "sessions" / str(channel_id), ignore_errors=True)
+
+    async def shutdown_all(self) -> None:
+        children = list(self._children.values())
+        self._children.clear()
+        await asyncio.gather(*(self._terminate(child) for child in children))
+
+    def reap_idle(self) -> None:
+        now = time.monotonic()
+        for channel_id, child in list(self._children.items()):
+            lock = self._locks.get(channel_id)
+            if lock is not None and lock.locked():
+                continue
+            if now - child.last_used < IDLE_SECONDS:
+                continue
+            del self._children[channel_id]
+            task = asyncio.create_task(self._terminate(child))
+            self._reaper_tasks.add(task)
+            task.add_done_callback(self._reaper_tasks.discard)
+
+    async def _ensure_child(self, channel_id: int, config: RuntimeConfig) -> _Child:
+        child = self._children.get(channel_id)
+        if child is not None and (child.config != config or child.broken or child.proc.returncode is not None):
+            await self._stop_child(channel_id)
+            child = None
+        if child is None:
+            child = await self._spawn(channel_id, config)
+            self._children[channel_id] = child
+        return child
+
+    async def _spawn(self, channel_id: int, config: RuntimeConfig) -> _Child:
+        root = Path(config.data_dir) / "pi"
+        empty = root / "empty"
+        sessions = root / "sessions" / str(channel_id)
+        agent_dir = root / "agent"
+        for directory in (root, empty, agent_dir, sessions):
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+        # pi resolves auth.json keys as config values: "$" templates and a leading "!" runs a shell command.
+        auth_key = config.api_key.replace("$", "$$")
+        if auth_key.startswith("!"):
+            auth_key = "$" + auth_key
+        tmp_path = agent_dir / f"auth.json.{os.getpid()}.{channel_id}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({config.provider: {"type": "api_key", "key": auth_key}}, f)
+        os.replace(tmp_path, agent_dir / "auth.json")
+
+        env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
+        env.update(FORCED_ENV)
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        env["ATELIER_DB"] = config.db_path
+        env["ATELIER_SKILL_DIRS"] = os.pathsep.join(config.skill_dirs)
+        if "ATELIER_GUILD_ID" in os.environ:
+            env["ATELIER_GUILD_ID"] = os.environ["ATELIER_GUILD_ID"]
+        if config.exa_api_key:
+            env["EXA_API_KEY"] = config.exa_api_key
+
+        args = [
+            self.pi_bin,
+            *PI_FLAGS,
+            "--provider",
+            config.provider,
+            "--model",
+            config.model,
+            "--system-prompt",
+            config.system_prompt,
+            "--session-dir",
+            str(sessions),
+            "--continue",
+            "-e",
+            self.tools_path,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(empty),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024,
+            )
+        except OSError as exc:
+            raise AgentError(f"cannot start the agent: {exc}") from None
+
+        tail: deque = deque(maxlen=40)
+        stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr, tail, config))
+        return _Child(proc, config, 1, time.monotonic(), tail, stderr_task)
+
+    @staticmethod
+    async def _drain_stderr(stream: asyncio.StreamReader, tail: deque, config: RuntimeConfig) -> None:
+        while True:
+            line = await stream.readline()
+            if not line:
+                return
+            text = _scrub(config, line.decode("utf-8", "replace").strip()[:500])
+            if text:
+                tail.append(text)
+
+    async def _prompt(self, child: _Child, message: str, images: list[dict] | None = None) -> str:
+        request_id = self._next_id(child)
+        payload = {"id": request_id, "type": "prompt", "message": message}
+        if images:
+            payload["images"] = images
+        await self._send(child, payload)
+        delivery = ""
+        error = ""
+        while True:
+            event = await self._read(child)
+            kind = event.get("type")
+            if kind == "response" and event.get("id") == request_id:
+                if not event.get("success"):
+                    raise AgentError(self._safe(child, event.get("error") or "the agent rejected the prompt"))
+                continue
+            if kind == "message_end":
+                message = event.get("message") or {}
+                if message.get("role") == "assistant":
+                    # Only the final assistant message counts: an error after a tool call fails the turn.
+                    failed = message.get("stopReason") == "error"
+                    error = str(message.get("errorMessage") or "the model call failed") if failed else ""
+            if kind == "delivery":
+                text = (event.get("delivery") or {}).get("text")
+                if text:
+                    delivery = text
+            if kind == "agent_settled":
+                break
+        if error:
+            raise AgentError(self._safe(child, error[:300]))
+        response = await self._request(child, {"type": "get_last_assistant_text"})
+        text = ((response.get("data") or {}).get("text") or delivery or "").strip()
+        if not text:
+            raise AgentError("the agent did not answer")
+        return text
+
+    async def _maybe_compact(self, channel_id: int, child: _Child) -> None:
+        try:
+            async with asyncio.timeout(TURN_TIMEOUT):
+                stats = await self._request(child, {"type": "get_session_stats"})
+                tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
+                if isinstance(tokens, (int, float)) and tokens > COMPACT_AT_TOKENS:
+                    await self._request(child, {"type": "compact"})
+        except TimeoutError:
+            await self._stop_child(channel_id)
+        except AgentError:
+            pass
+
+    async def _request(self, child: _Child, payload: dict) -> dict:
+        request_id = self._next_id(child)
+        await self._send(child, {**payload, "id": request_id})
+        while True:
+            event = await self._read(child)
+            if event.get("type") == "response" and event.get("id") == request_id:
+                if not event.get("success"):
+                    raise AgentError(self._safe(child, event.get("error") or "the agent returned an error"))
+                return event
+
+    async def _read(self, child: _Child) -> dict:
+        while True:
+            line = await child.proc.stdout.readline()
+            if not line:
+                tail = " | ".join(list(child.stderr_tail)[-3:])
+                message = "the agent process exited"
+                raise AgentError(f"{message}: {tail}" if tail else message)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "extension_ui_request":
+                if event.get("method") in UI_METHODS_NEEDING_REPLY:
+                    try:
+                        await self._send(child, {"type": "extension_ui_response", "id": event["id"], "cancelled": True})
+                    except AgentError:
+                        pass
+                continue
+            if event.get("type") == "extension_error":
+                child.broken = True
+                error = self._safe(child, event.get("error") or "unknown error")
+                raise AgentError(f"the agent tools failed to load: {error}")
+            return event
+
+    @staticmethod
+    def _next_id(child: _Child) -> str:
+        request_id = str(child.next_id)
+        child.next_id += 1
+        return request_id
+
+    async def _send(self, child: _Child, payload: dict) -> None:
+        stdin = child.proc.stdin
+        if stdin is None or stdin.is_closing():
+            raise AgentError("the agent process is not running")
+        try:
+            stdin.write((json.dumps(payload) + "\n").encode())
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            raise AgentError("the agent process is not running") from None
+
+    @staticmethod
+    def _safe(child: _Child, message: str) -> str:
+        return _scrub(child.config, str(message))
+
+    async def _stop_child(self, channel_id: int) -> None:
+        child = self._children.pop(channel_id, None)
+        if child is not None:
+            await self._terminate(child)
+
+    async def _terminate(self, child: _Child) -> None:
+        proc = child.proc
+        child.stderr_task.cancel()
+        stdin = proc.stdin
+        if stdin is not None and not stdin.is_closing():
+            try:
+                stdin.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                async with asyncio.timeout(5):
+                    await proc.wait()
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        await asyncio.gather(child.stderr_task, return_exceptions=True)

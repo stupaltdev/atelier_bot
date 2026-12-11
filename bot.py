@@ -9,6 +9,8 @@ import discord
 import numpy as np
 from PIL import Image, ImageSequence
 
+from atelier_agent.cog import setup as setup_agent
+
 ASSETS_DIR = Path(__file__).parent / "sticker_assets"
 HEALING_DIR = Path(__file__).parent / "healing-assets"
 STICKER_EXTS = {".png", ".jpg", ".jpeg"}
@@ -290,7 +292,9 @@ def apply_healing(base_bytes: bytes, fmt: str = "gif") -> io.BytesIO:
     return result
 
 
-bot = discord.Bot()
+bot = discord.Bot(
+    intents=discord.Intents.default() | discord.Intents(message_content=True, members=True)
+)
 
 
 async def sticker_autocomplete(ctx: discord.AutocompleteContext):
@@ -498,6 +502,9 @@ async def help_command(ctx: discord.ApplicationContext):
         embed.add_field(name=f"/{cmd.name} {options}".strip(), value=cmd.description, inline=False)
     embed.set_footer(text="<required> [optional]", icon_url="attachment://atelier_logo.png")
     await ctx.respond(embed=embed, file=logo)
+
+
+setup_agent(bot)
 
 
 @bot.event
