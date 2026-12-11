@@ -1,6 +1,7 @@
 import base64
 import io
 import os
+import random
 from pathlib import Path
 
 import discord
@@ -18,6 +19,11 @@ OPT_IN_NOTICE = (
 OPT_OUT_NOTICE = "you've opted out. `/agent optin` to use Atelier again."
 NOT_CONFIGURED = "the owner hasn't set up a model yet"
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+DEFAULT_RANDOM_ODDS = 500
+RANDOM_REPLY_HINT = (
+    "(nobody pinged you: you're randomly chiming in on this message unprompted. "
+    "Keep it short and natural, and don't explain that you're doing it.)"
+)
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 NO_MENTIONS = discord.AllowedMentions(
@@ -200,6 +206,29 @@ def _with_notice(notice: str, text: str) -> str:
     return f"{notice}\n\n{text}" if notice else text
 
 
+def _random_odds() -> int:
+    """1-in-N chance of replying to a message nobody pinged. 0 disables it."""
+    raw = os.environ.get("ATELIER_RANDOM_REPLY_ODDS", "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_RANDOM_ODDS
+    except ValueError:
+        return DEFAULT_RANDOM_ODDS
+
+
+async def _maybe_chime_in(message: discord.Message) -> None:
+    """Occasionally reply to an ordinary message. Only for members who already opted in (never opts anyone in),
+    and silently skipped when no model is configured."""
+    odds = _random_odds()
+    if odds <= 0 or random.randrange(odds) != 0:
+        return
+    if not message.content.strip() or store.opt_status(message.author.id) != "in":
+        return
+    if not _configured(_config()):
+        return
+    prompt = f"{RANDOM_REPLY_HINT}\n\n{message.content.strip()}"
+    await _run_turn(message, prompt, attachments=list(message.attachments))
+
+
 async def _replied_to(message: discord.Message) -> discord.Message | None:
     reference = message.reference
     if message.type != discord.MessageType.reply or reference is None or reference.message_id is None:
@@ -272,6 +301,7 @@ def setup(bot: discord.Bot) -> None:
         mentioned = _bot.user in message.mentions
         parent = await _replied_to(message)
         if not (mentioned or (parent is not None and parent.author.id == _bot.user.id)):
+            await _maybe_chime_in(message)
             return
 
         # Images on the message itself, plus the one it replies to ("@Atelier what is this?" on someone's photo),
