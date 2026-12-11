@@ -1,0 +1,196 @@
+import dataclasses
+import json
+import os
+import sqlite3
+import threading
+import time
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  user_id INTEGER PRIMARY KEY,
+  status TEXT NOT NULL CHECK (status IN ('in','out')),
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  channel_name TEXT NOT NULL,
+  author_id INTEGER NOT NULL,
+  author_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  is_bot INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id', tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  author_id INTEGER,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='id', tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channel_state (channel_id INTEGER PRIMARY KEY, last_seen_id INTEGER NOT NULL);
+"""
+
+# External-content FTS5 tables need these to stay in sync with their source table.
+FTS_TRIGGERS = """
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
+  INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
+END;
+"""
+
+
+@dataclasses.dataclass(frozen=True)
+class StoredMessage:
+    id: int
+    guild_id: int
+    channel_id: int
+    channel_name: str
+    author_id: int
+    author_name: str
+    content: str
+    created_at: int
+    is_bot: bool
+
+
+class Store:
+    def __init__(self, path: str | os.PathLike) -> None:
+        self.path = os.path.abspath(os.fspath(path))
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute("PRAGMA foreign_keys=ON")
+            self._db.executescript(SCHEMA + FTS_TRIGGERS)
+            self._db.commit()
+
+    def opt_status(self, user_id: int) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT status FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_opt(self, user_id: int, status: str) -> None:
+        if status not in ("in", "out"):
+            raise ValueError(f"invalid opt status: {status!r}")
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO users(user_id, status, updated_at) VALUES (?, ?, ?)",
+                (user_id, status, int(time.time())),
+            )
+            if status == "out":
+                self._db.execute("DELETE FROM messages WHERE author_id=?", (user_id,))
+                self._db.execute("DELETE FROM memories WHERE author_id=?", (user_id,))
+
+    def add_message(self, m: StoredMessage) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                # Upsert, not INSERT OR REPLACE: REPLACE skips the delete trigger and leaves stale FTS rows.
+                "INSERT INTO messages"
+                "(id, guild_id, channel_id, channel_name, author_id, author_name, content, created_at, is_bot)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET guild_id=excluded.guild_id, channel_id=excluded.channel_id,"
+                " channel_name=excluded.channel_name, author_id=excluded.author_id,"
+                " author_name=excluded.author_name, content=excluded.content,"
+                " created_at=excluded.created_at, is_bot=excluded.is_bot",
+                (
+                    m.id, m.guild_id, m.channel_id, m.channel_name, m.author_id,
+                    m.author_name, m.content, m.created_at, int(m.is_bot),
+                ),
+            )
+
+    def edit_message(self, message_id: int, content: str) -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE messages SET content=? WHERE id=?", (content, message_id))
+
+    def delete_message(self, message_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM messages WHERE id=?", (message_id,))
+
+    def messages_after(self, channel_id: int, after_id: int, limit: int) -> list[StoredMessage]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, guild_id, channel_id, channel_name, author_id, author_name, content,"
+                " created_at, is_bot FROM messages WHERE channel_id=? AND id>?"
+                " ORDER BY id DESC LIMIT ?",
+                (channel_id, after_id, limit),
+            ).fetchall()
+        return [StoredMessage(*r[:8], bool(r[8])) for r in reversed(rows)]
+
+    def last_seen(self, channel_id: int) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT last_seen_id FROM channel_state WHERE channel_id=?", (channel_id,)
+            ).fetchone()
+        return row[0] if row else 0
+
+    def set_last_seen(self, channel_id: int, message_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO channel_state(channel_id, last_seen_id) VALUES (?, ?)",
+                (channel_id, message_id),
+            )
+
+    def get_setting(self, key: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_setting(self, key: str, value: str | None) -> None:
+        with self._lock, self._db:
+            if value is None:
+                self._db.execute("DELETE FROM settings WHERE key=?", (key,))
+            else:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value)
+                )
+
+    def export_jsonl(self, guild_id: int) -> bytes:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, guild_id, channel_id, channel_name, author_id, author_name, content,"
+                " created_at, is_bot FROM messages WHERE guild_id=? ORDER BY id",
+                (guild_id,),
+            ).fetchall()
+        lines = [
+            json.dumps(dataclasses.asdict(StoredMessage(*r[:8], bool(r[8]))), ensure_ascii=False)
+            for r in rows
+        ]
+        return "".join(line + "\n" for line in lines).encode("utf-8")
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            users = dict(
+                self._db.execute("SELECT status, count(*) FROM users GROUP BY status").fetchall()
+            )
+            messages = self._db.execute("SELECT count(*) FROM messages").fetchone()[0]
+            memories = self._db.execute("SELECT count(*) FROM memories").fetchone()[0]
+        return {
+            "users_in": users.get("in", 0),
+            "users_out": users.get("out", 0),
+            "messages": messages,
+            "memories": memories,
+        }
