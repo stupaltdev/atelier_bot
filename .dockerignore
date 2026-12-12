@@ -1,0 +1,7 @@
+.git
+.env
+.venv
+__pycache__
+*.pyc
+data
+atelier_agent/pi/node_modules
