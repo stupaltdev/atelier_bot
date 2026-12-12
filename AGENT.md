@@ -3,7 +3,7 @@
 Atelier is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3). The model only has
-`web_search`, `load_skill` and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
+`web_search`, `web_fetch`, `load_skill` and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
 No files, no shell. It can read images and sees the message being replied to.
 
 ## Setup
@@ -21,12 +21,12 @@ No files, no shell. It can read images and sees the message being replied to.
 
 ## Using it
 
-- `/ask prompt:... [image:...]`, or mention the bot, or reply to one of its messages.
+- `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present.
 - Images: attach up to 4 (png/jpeg/gif/webp, 10 MB each) to the message, or mention the bot in a reply to a message
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
-- Replies: when you reply to a message and mention the bot, it sees that message too. Messages from people who
+- Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
-- `/agent optin`, `/agent optout`, `/agent status`.
+- `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`.
 - First use opts a member in automatically. Opted-out members are not stored and cannot use the bot.
 
 ## Owner dashboard
@@ -58,5 +58,5 @@ inside skill folders, nothing else on disk.
 - Opt-in by use. Only members who used the agent have their messages stored.
 - Opting out deletes that member's stored messages and memories, and blocks further use.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
-  configured model provider and Exa, when `web_search` is used.
+  configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - Sessions are compacted at ~100k context tokens.

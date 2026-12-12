@@ -1,15 +1,18 @@
+import asyncio
 import base64
 import io
 import os
+import re
 from pathlib import Path
 
 import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
-from .prompt import SYSTEM_PROMPT, build_turn, format_context, format_reply
+from .prompt import SYSTEM_PROMPT, build_turn, format_context, format_reply, speaker_label
 from .runtime import AgentError, AgentRuntime, RuntimeConfig
 from .store import Store, StoredMessage
+from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
 OPT_IN_NOTICE = (
     "you're opted in: your messages in this server are now part of Atelier's context "
@@ -20,6 +23,10 @@ NOT_CONFIGURED = "the owner hasn't set up a model yet"
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_SUMMON_WORDS = 10
+MIN_SUMMON_LEN = 2
+MAX_SUMMON_LEN = 40
+_STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
     users=False, roles=False, everyone=False, replied_user=True
 )
@@ -28,6 +35,29 @@ store: Store | None = None
 runtime: AgentRuntime | None = None
 _bot: discord.Bot | None = None
 _guild_id: int | None = None
+_channel_locks: dict[int, asyncio.Lock] = {}
+
+
+def _channel_lock(channel_id: int) -> asyncio.Lock:
+    return _channel_locks.setdefault(channel_id, asyncio.Lock())
+
+
+def _normalize_summon_word(raw: str) -> str:
+    return " ".join(raw.strip().split()).lower()
+
+
+def _matches_summon_word(content: str, words: list[str]) -> bool:
+    if not content or not words:
+        return False
+    cleaned = " ".join(_STRIP_FOR_SUMMON.sub(" ", content).split())
+    if not cleaned:
+        return False
+    for word in words:
+        prefix = r"(?<!\w)" if word[0].isalnum() or word[0] == "_" else ""
+        suffix = r"(?!\w)" if word[-1].isalnum() or word[-1] == "_" else ""
+        if re.search(prefix + re.escape(word) + suffix, cleaned, re.IGNORECASE):
+            return True
+    return False
 
 
 def _data_dir() -> Path:
@@ -85,8 +115,35 @@ async def _is_owner(user) -> bool:
     return await _bot.is_owner(user)
 
 
+def _discord_name(user) -> str:
+    return getattr(user, "global_name", None) or user.name
+
+
+def _clean_text(text: str, message: discord.Message) -> str:
+    transformations = {
+        re.escape(f"<#{channel.id}>"): f"#{channel.name}"
+        for channel in message.channel_mentions
+    }
+    for member in message.mentions:
+        label = speaker_label(_discord_name(member), member.id, member.name)
+        transformations[re.escape(f"<@{member.id}>")] = f"@{label}"
+        transformations[re.escape(f"<@!{member.id}>")] = f"@{label}"
+    if message.guild is not None:
+        for role in message.role_mentions:
+            transformations[re.escape(f"<@&{role.id}>")] = f"@{role.name}"
+    content = text
+    if transformations:
+        pattern = re.compile("|".join(transformations))
+        content = pattern.sub(lambda m: transformations.get(re.escape(m.group(0)), ""), content)
+    return discord.utils.escape_mentions(content)
+
+
+def _clean_content(message: discord.Message) -> str:
+    return _clean_text(message.content, message)
+
+
 def _content_of(message: discord.Message) -> str:
-    content = message.clean_content
+    content = _clean_content(message)
     for attachment in message.attachments:
         content += f" [attachment: {attachment.filename}]"
     return content
@@ -99,7 +156,7 @@ def _stored(message: discord.Message, is_bot: bool = False) -> StoredMessage:
         channel_id=message.channel.id,
         channel_name=getattr(message.channel, "name", None) or "unknown",
         author_id=message.author.id,
-        author_name=getattr(message.author, "display_name", message.author.name),
+        author_name=_discord_name(message.author),
         content=_content_of(message),
         created_at=int(message.created_at.timestamp()),
         is_bot=is_bot,
@@ -165,29 +222,44 @@ async def _run_turn(
         await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
         return
 
-    seen = store.last_seen(channel.id)
-    # The agent's own replies are already in its session history.
-    background = [
-        m for m in store.messages_after(channel.id, seen, 40)
-        if m.id != trigger.id and not m.is_bot
-    ]
-    context = format_context(_trim(background, 6000))
-    async with channel.typing():
-        images = await _read_images(attachments or [])
-        turn = build_turn(
-            getattr(author, "display_name", author.name),
-            author.id,
-            getattr(channel, "name", None) or "unknown",
-            context,
-            prompt,
-            len(images),
-            reply,
+    tz_name = store.get_timezone(author.id)
+    tz_info = resolve_tzinfo(tz_name) if tz_name else None
+    if tz_name and tz_info is None:
+        tz_name = None
+
+    async with _channel_lock(channel.id):
+        seen = store.last_seen(channel.id)
+        # The agent's own replies are already in its session history.
+        background = [
+            m for m in store.messages_after(channel.id, seen, 40)
+            if m.id < trigger.id and not m.is_bot
+        ]
+        profiles = store.get_profiles({m.author_id for m in background})
+        context = format_context(
+            _trim(background, 6000),
+            tz=tz_info,
+            zone_label=tz_name or "UTC",
+            profiles=profiles,
         )
-        try:
-            answer = await runtime.ask(channel.id, config, turn, images)
-            store.set_last_seen(channel.id, trigger.id)
-        except AgentError as e:
-            answer = f"something went wrong: {e}"
+        async with channel.typing():
+            images = await _read_images(attachments or [])
+            turn = build_turn(
+                _discord_name(author),
+                author.id,
+                getattr(channel, "name", None) or "unknown",
+                context,
+                prompt,
+                len(images),
+                reply,
+                user_tz=tz_name,
+                tz=tz_info,
+                user_handle=author.name,
+            )
+            try:
+                answer = await runtime.ask(channel.id, config, turn, images)
+                store.set_last_seen(channel.id, trigger.id)
+            except AgentError as e:
+                answer = f"something went wrong: {e}"
 
     for index, chunk in enumerate(_split(_with_notice(notice, answer))):
         if index == 0:
@@ -262,7 +334,10 @@ def setup(bot: discord.Bot) -> None:
             return
 
         is_self = _bot.user is not None and message.author.id == _bot.user.id
-        if is_self or store.opt_status(message.author.id) == "in":
+        opt_status = None if is_self else store.opt_status(message.author.id)
+        if is_self or opt_status == "in":
+            if not is_self:
+                store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             store.add_message(_stored(message, is_bot=is_self))
         if message.author.bot:
             return
@@ -270,9 +345,15 @@ def setup(bot: discord.Bot) -> None:
         if _bot.user is None:
             return
         mentioned = _bot.user in message.mentions
-        parent = await _replied_to(message)
-        if not (mentioned or (parent is not None and parent.author.id == _bot.user.id)):
+        summon_matched = False
+        if not mentioned and opt_status != "out":
+            summon_matched = _matches_summon_word(
+                message.content, store.get_summon_words(message.author.id)
+            )
+        if not (mentioned or summon_matched):
             return
+
+        parent = await _replied_to(message)
 
         # Images on the message itself, plus the one it replies to ("@Atelier what is this?" on someone's photo),
         # but only when the parent's author consented: never-users and opted-out members stay out.
@@ -280,22 +361,25 @@ def setup(bot: discord.Bot) -> None:
             parent.author.id in (message.author.id, _bot.user.id)
             or store.opt_status(parent.author.id) == "in"
         )
+        if parent_ok and not parent.author.bot:
+            store.upsert_profile(parent.author.id, _discord_name(parent.author), parent.author.name)
         attachments = list(message.attachments) + (list(parent.attachments) if parent_ok else [])
         has_image = any(
             (a.content_type or "").split(";")[0].strip() in IMAGE_TYPES for a in attachments
         )
-        prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
-        prompt = prompt.strip()
+        raw_prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
+        prompt = _clean_text(raw_prompt, message).strip()
         if not prompt and not has_image:
             return
         prompt = prompt or "(no text, just the image)"
         reply = ""
         if parent is not None:
             reply = format_reply(
-                getattr(parent.author, "display_name", parent.author.name),
+                _discord_name(parent.author),
                 parent.author.id,
                 _content_of(parent) if parent_ok else None,
                 parent.author.id == _bot.user.id,
+                author_username=parent.author.name,
             )
 
         allowed, notice = _can_use(message.author)
@@ -303,6 +387,7 @@ def setup(bot: discord.Bot) -> None:
             await message.reply(OPT_OUT_NOTICE, allowed_mentions=NO_MENTIONS)
             return
         if notice:
+            store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             store.add_message(_stored(message))
         await _run_turn(message, prompt, notice=notice, attachments=attachments, reply=reply)
 
@@ -335,8 +420,10 @@ def setup(bot: discord.Bot) -> None:
             await ctx.respond("that image is too big (10 MB max)", ephemeral=True)
             return
         with_image = f" [image: {image.filename}]" if image else ""
+        author_name = _discord_name(ctx.author)
+        store.upsert_profile(ctx.author.id, author_name, ctx.author.name)
         await ctx.respond(
-            f"**{ctx.author.display_name}** asked: {prompt}{with_image}"[:2000],
+            f"**{author_name}** asked: {prompt}{with_image}"[:2000],
             allowed_mentions=discord.AllowedMentions.none(),
         )
         message = await ctx.interaction.original_response()
@@ -347,7 +434,7 @@ def setup(bot: discord.Bot) -> None:
                 channel_id=message.channel.id,
                 channel_name=getattr(message.channel, "name", None) or "unknown",
                 author_id=ctx.author.id,
-                author_name=ctx.author.display_name,
+                author_name=author_name,
                 content=prompt + with_image,
                 created_at=int(message.created_at.timestamp()),
                 is_bot=False,
@@ -375,14 +462,149 @@ def setup(bot: discord.Bot) -> None:
     async def agent_optout(ctx: discord.ApplicationContext):
         store.set_opt(ctx.author.id, "out")
         await ctx.respond(
-            "you're out. deleted your stored messages and memories. `/agent optin` to come back.",
+            "you're out. deleted your stored messages, memories, timezone, and summon words. `/agent optin` to come back.",
             ephemeral=True,
         )
 
     @agent_group.command(name="status", description="Show your Atelier opt status")
     async def agent_status(ctx: discord.ApplicationContext):
+        status = store.opt_status(ctx.author.id) or "not set"
+        tz = store.get_timezone(ctx.author.id)
+        tz_line = f"{tz} ({format_local_now(tz)})" if tz else "not set"
+        words = store.get_summon_words(ctx.author.id)
+        summon_line = ", ".join(f"`{w}`" for w in words) if words else "none"
         await ctx.respond(
-            f"your status: {store.opt_status(ctx.author.id) or 'not set'}",
+            f"your status: {status}\nyour timezone: {tz_line}\nyour summon words: {summon_line}",
+            ephemeral=True,
+        )
+
+    summon_group = agent_group.create_subgroup(
+        "summon", "Manage your personal summon words"
+    )
+
+    async def summon_remove_autocomplete(ctx: discord.AutocompleteContext):
+        query = ctx.value.strip().lower()
+        words = store.get_summon_words(ctx.interaction.user.id)
+        if not query:
+            return words[:25]
+        return [w for w in words if query in w][:25]
+
+    @summon_group.command(name="list", description="List your personal summon words")
+    async def summon_list(ctx: discord.ApplicationContext):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        words = store.get_summon_words(ctx.author.id)
+        if not words:
+            await ctx.respond(
+                "you have no summon words set. add one with `/agent summon add`.",
+                ephemeral=True,
+            )
+            return
+        await ctx.respond(
+            "your summon words: " + ", ".join(f"`{w}`" for w in words),
+            ephemeral=True,
+        )
+
+    @summon_group.command(name="add", description="Add a word or phrase that summons Atelier for your messages")
+    async def summon_add(
+        ctx: discord.ApplicationContext,
+        word: discord.Option(str, "Word or phrase (2-40 chars, case-insensitive)"),
+    ):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        normalized = _normalize_summon_word(word)
+        if len(normalized) < MIN_SUMMON_LEN or len(normalized) > MAX_SUMMON_LEN:
+            await ctx.respond(
+                f"summon words must be between {MIN_SUMMON_LEN} and {MAX_SUMMON_LEN} characters.",
+                ephemeral=True,
+            )
+            return
+        existing = store.get_summon_words(ctx.author.id)
+        if normalized in existing:
+            await ctx.respond(f"`{normalized}` is already in your summon words.", ephemeral=True)
+            return
+        if len(existing) >= MAX_SUMMON_WORDS:
+            await ctx.respond(
+                f"you can have up to {MAX_SUMMON_WORDS} summon words. remove one first with `/agent summon remove`.",
+                ephemeral=True,
+            )
+            return
+        store.add_summon_word(ctx.author.id, normalized)
+        await ctx.respond(f"added `{normalized}` to your summon words.", ephemeral=True)
+
+    @summon_group.command(name="remove", description="Remove one of your summon words")
+    async def summon_remove(
+        ctx: discord.ApplicationContext,
+        word: discord.Option(str, "Summon word to remove", autocomplete=summon_remove_autocomplete),
+    ):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        normalized = _normalize_summon_word(word)
+        if not store.remove_summon_word(ctx.author.id, normalized):
+            await ctx.respond(f"`{normalized}` wasn't in your summon words.", ephemeral=True)
+            return
+        await ctx.respond(f"removed `{normalized}` from your summon words.", ephemeral=True)
+
+    @summon_group.command(name="clear", description="Remove all of your summon words")
+    async def summon_clear(ctx: discord.ApplicationContext):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        count = store.clear_summon_words(ctx.author.id)
+        if count == 0:
+            await ctx.respond("you didn't have any summon words set.", ephemeral=True)
+            return
+        await ctx.respond(f"cleared {count} summon word{'s' if count != 1 else ''}.", ephemeral=True)
+
+    async def timezone_autocomplete(ctx: discord.AutocompleteContext):
+        return suggest_timezones(ctx.value)
+
+    @agent_group.command(name="timezone", description="View, set, or clear your timezone")
+    async def agent_timezone(
+        ctx: discord.ApplicationContext,
+        zone: discord.Option(
+            str,
+            "IANA timezone (e.g. America/New_York), UTC offset (e.g. UTC+2), or 'clear'",
+            autocomplete=timezone_autocomplete,
+            required=False,
+        ),
+    ):
+        if store.opt_status(ctx.author.id) == "out":
+            await ctx.respond(OPT_OUT_NOTICE, ephemeral=True)
+            return
+        if zone is None:
+            current = store.get_timezone(ctx.author.id)
+            if not current:
+                await ctx.respond(
+                    "you haven't set a timezone yet. run `/agent timezone` with a zone like "
+                    "`America/New_York`, `Europe/London`, or `UTC+2`.",
+                    ephemeral=True,
+                )
+                return
+            await ctx.respond(
+                f"your timezone is `{current}` ({format_local_now(current)}). "
+                "use `/agent timezone clear` to remove it.",
+                ephemeral=True,
+            )
+            return
+        if zone.strip().lower() in {"clear", "none", "off", "reset", "remove", "unset"}:
+            store.set_timezone(ctx.author.id, None)
+            await ctx.respond("cleared your timezone.", ephemeral=True)
+            return
+        normalized = parse_timezone(zone)
+        if normalized is None:
+            await ctx.respond(
+                f"couldn't recognize `{zone}` as a timezone. try an IANA name like "
+                "`America/New_York` or `Europe/London`, or an offset like `UTC+2`.",
+                ephemeral=True,
+            )
+            return
+        store.set_timezone(ctx.author.id, normalized)
+        await ctx.respond(
+            f"timezone set to `{normalized}` ({format_local_now(normalized)}).",
             ephemeral=True,
         )
 

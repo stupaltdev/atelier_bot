@@ -15,7 +15,7 @@ TURN_TIMEOUT = 300
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,load_skill,remember,forget,recall_memory,search_messages"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages"
 PI_FLAGS = [
     "--mode",
     "rpc",
