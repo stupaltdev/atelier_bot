@@ -4,6 +4,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 
 
 SCHEMA = """
@@ -39,6 +40,18 @@ CREATE TABLE IF NOT EXISTS user_timezones (
   user_id INTEGER PRIMARY KEY,
   timezone TEXT NOT NULL,
   updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id INTEGER PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  username TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_summon_words (
+  user_id INTEGER NOT NULL,
+  word TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, word)
 );
 """
 
@@ -110,6 +123,8 @@ class Store:
                 self._db.execute("DELETE FROM messages WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM memories WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
+                self._db.execute("DELETE FROM user_profiles WHERE user_id=?", (user_id,))
+                self._db.execute("DELETE FROM user_summon_words WHERE user_id=?", (user_id,))
 
     def add_message(self, m: StoredMessage) -> None:
         with self._lock, self._db:
@@ -156,9 +171,65 @@ class Store:
     def set_last_seen(self, channel_id: int, message_id: int) -> None:
         with self._lock, self._db:
             self._db.execute(
-                "INSERT OR REPLACE INTO channel_state(channel_id, last_seen_id) VALUES (?, ?)",
+                "INSERT INTO channel_state(channel_id, last_seen_id) VALUES (?, ?)"
+                " ON CONFLICT(channel_id) DO UPDATE SET"
+                " last_seen_id = MAX(channel_state.last_seen_id, excluded.last_seen_id)",
                 (channel_id, message_id),
             )
+
+    def upsert_profile(self, user_id: int, display_name: str, username: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO user_profiles(user_id, display_name, username, updated_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(user_id) DO UPDATE SET"
+                " display_name=excluded.display_name, username=excluded.username, updated_at=excluded.updated_at",
+                (user_id, display_name, username, int(time.time())),
+            )
+
+    def get_profiles(self, user_ids: Iterable[int]) -> dict[int, tuple[str, str]]:
+        ids = list(dict.fromkeys(user_ids))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT user_id, display_name, username FROM user_profiles WHERE user_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return {row[0]: (row[1], row[2]) for row in rows}
+
+    def get_summon_words(self, user_id: int) -> list[str]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT word FROM user_summon_words WHERE user_id=? ORDER BY word",
+                (user_id,),
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def add_summon_word(self, user_id: int, word: str) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO user_summon_words(user_id, word, created_at) VALUES (?, ?, ?)",
+                (user_id, word, int(time.time())),
+            )
+        return cur.rowcount > 0
+
+    def remove_summon_word(self, user_id: int, word: str) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM user_summon_words WHERE user_id=? AND word=?",
+                (user_id, word),
+            )
+        return cur.rowcount > 0
+
+    def clear_summon_words(self, user_id: int) -> int:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM user_summon_words WHERE user_id=?",
+                (user_id,),
+            )
+        return cur.rowcount
 
     def get_setting(self, key: str) -> str | None:
         with self._lock:
