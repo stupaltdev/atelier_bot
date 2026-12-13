@@ -21,7 +21,7 @@ No files, no shell. It can read images, sees reactions and the message being rep
 
 ## Using it
 
-- `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present. Messages that ping @everyone, @here or a role are ignored (summon words too) unless they also mention the bot directly or reply-ping it.
+- `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present. Messages that ping @everyone, @here or a role are ignored (summon words too) unless they also mention the bot directly or reply-ping it. Pinging the bot's own role (the one Discord creates for it, often with the same name) counts as mentioning the bot.
 - Images: attach up to 4 (png/jpeg/gif/webp, 10 MB each) to the message, or mention the bot in a reply to a message
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who

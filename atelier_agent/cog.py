@@ -499,9 +499,13 @@ def setup(bot: discord.Bot) -> None:
 
         if _bot.user is None:
             return
-        mentioned = _bot.user in message.mentions
-        # @everyone/@here and role pings are broadcasts, not requests for Nib. Unless the bot user itself is
-        # mentioned (directly, or via a reply-ping on one of its messages), ignore them, summon words included.
+        # Nib's own managed role often shares its name, so pinging that role counts as a direct mention.
+        self_role = message.guild.self_role
+        self_role_pinged = self_role is not None and self_role.id in message.raw_role_mentions
+        mentioned = _bot.user in message.mentions or self_role_pinged
+        # @everyone/@here and other role pings are broadcasts, not requests for Nib. Unless Nib itself is
+        # mentioned (directly, via its own role, or via a reply-ping on one of its messages), ignore them,
+        # summon words included.
         if not mentioned and (message.mention_everyone or message.raw_role_mentions):
             return
         summon_matched = False
@@ -527,6 +531,8 @@ def setup(bot: discord.Bot) -> None:
             (a.content_type or "").split(";")[0].strip() in IMAGE_TYPES for a in attachments
         )
         raw_prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
+        if self_role_pinged:
+            raw_prompt = raw_prompt.replace(f"<@&{self_role.id}>", "")
         prompt = _clean_text(raw_prompt, message).strip()
         if not prompt and not has_image:
             return
