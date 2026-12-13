@@ -500,6 +500,10 @@ def setup(bot: discord.Bot) -> None:
         if _bot.user is None:
             return
         mentioned = _bot.user in message.mentions
+        # @everyone/@here and role pings are broadcasts, not requests for Nib. Unless the bot user itself is
+        # mentioned (directly, or via a reply-ping on one of its messages), ignore them, summon words included.
+        if not mentioned and (message.mention_everyone or message.raw_role_mentions):
+            return
         summon_matched = False
         if not mentioned and opt_status != "out":
             summon_matched = _matches_summon_word(
