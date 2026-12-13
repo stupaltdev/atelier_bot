@@ -3,15 +3,27 @@ import base64
 import io
 import os
 import re
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
-from .prompt import SYSTEM_PROMPT, build_turn, format_context, format_reply, speaker_label
+from .prompt import (
+    NO_REPLY_TOKEN,
+    SYSTEM_PROMPT,
+    build_reaction_prompt,
+    build_turn,
+    format_context,
+    format_memories,
+    format_reactions,
+    format_reply,
+    speaker_label,
+)
 from .runtime import AgentError, AgentRuntime, RuntimeConfig
-from .store import Store, StoredMessage
+from .store import PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
 OPT_IN_NOTICE = (
@@ -26,6 +38,11 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_SUMMON_WORDS = 10
 MIN_SUMMON_LEN = 2
 MAX_SUMMON_LEN = 40
+CLOCK_EMOJI = "⏰"
+REACTION_COOLDOWN_SECONDS = 180
+REACTION_MAX_AGE_SECONDS = 30 * 60
+REACTION_SELF_AGE_SECONDS = 10 * 60
+REACTION_ENGAGED_CAP = 500
 _STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
     users=False, roles=False, everyone=False, replied_user=True
@@ -36,6 +53,8 @@ runtime: AgentRuntime | None = None
 _bot: discord.Bot | None = None
 _guild_id: int | None = None
 _channel_locks: dict[int, asyncio.Lock] = {}
+_reaction_cooldowns: dict[int, float] = {}
+_reaction_engaged: OrderedDict[int, float] = OrderedDict()
 
 
 def _channel_lock(channel_id: int) -> asyncio.Lock:
@@ -58,6 +77,40 @@ def _matches_summon_word(content: str, words: list[str]) -> bool:
         if re.search(prefix + re.escape(word) + suffix, cleaned, re.IGNORECASE):
             return True
     return False
+
+
+def _emoji_key(emoji: discord.PartialEmoji | discord.Emoji | str) -> str:
+    if isinstance(emoji, str):
+        return emoji
+    if getattr(emoji, "id", None) is not None:
+        return f":{emoji.name}:"
+    return emoji.name or str(emoji)
+
+
+def _resolve_discord_emoji(guild: discord.Guild | None, raw: str):
+    cleaned = raw.strip()
+    if guild is not None:
+        match = re.match(r"^<a?:([A-Za-z0-9_]{2,32}):(\d+)>$", cleaned)
+        if match:
+            target_id = int(match.group(2))
+            for item in guild.emojis:
+                if item.id == target_id:
+                    return item
+        short = re.match(r"^:?([A-Za-z0-9_]{2,32}):?$", cleaned)
+        if short:
+            name = short.group(1).lower()
+            for item in guild.emojis:
+                if item.name.lower() == name:
+                    return item
+            return None
+    return cleaned
+
+
+def _mark_reaction_engaged(message_id: int, now: float) -> None:
+    _reaction_engaged[message_id] = now
+    _reaction_engaged.move_to_end(message_id)
+    while len(_reaction_engaged) > REACTION_ENGAGED_CAP:
+        _reaction_engaged.popitem(last=False)
 
 
 def _data_dir() -> Path:
@@ -86,6 +139,7 @@ def _config() -> RuntimeConfig:
         data_dir=data_dir,
         system_prompt=SYSTEM_PROMPT + ("\n" + index + "\n" if index else ""),
         skill_dirs=dirs,
+        guild_id=_guild_id or 0,
     )
 
 
@@ -113,6 +167,17 @@ async def _is_owner(user) -> bool:
     if owner:
         return str(user.id) == owner
     return await _bot.is_owner(user)
+
+
+def _env_admin_ids() -> set[int]:
+    raw = os.environ.get("ATELIER_ADMIN_IDS", "")
+    return {int(tok) for tok in re.split(r"[\s,]+", raw.strip()) if tok.isdigit()}
+
+
+async def _is_admin(user) -> bool:
+    if await _is_owner(user):
+        return True
+    return user.id in _env_admin_ids() or store.is_admin(user.id)
 
 
 def _discord_name(user) -> str:
@@ -207,6 +272,40 @@ async def _read_images(attachments: list[discord.Attachment]) -> list[dict]:
     return images
 
 
+async def _apply_pending_reactions(
+    channel: discord.abc.Messageable,
+    trigger: discord.Message,
+    pending: list[PendingReaction],
+) -> None:
+    if not pending:
+        return
+    guild = getattr(trigger, "guild", None)
+    bot_id = _bot.user.id if _bot and _bot.user else None
+    cache: dict[int, discord.Message | None] = {trigger.id: trigger}
+    for item in pending:
+        target_id = item.target_message_id or trigger.id
+        target = cache.get(target_id)
+        if target_id not in cache:
+            try:
+                target = await channel.fetch_message(target_id)
+            except discord.HTTPException:
+                target = None
+            cache[target_id] = target
+        if target is None:
+            continue
+        if target.author.id != bot_id and store.opt_status(target.author.id) != "in":
+            continue
+        resolved = _resolve_discord_emoji(guild, item.emoji)
+        if resolved is None:
+            continue
+        try:
+            await target.add_reaction(resolved)
+        except discord.HTTPException:
+            continue
+        if bot_id is not None and guild is not None:
+            store.add_reaction(target.id, guild.id, channel.id, bot_id, _emoji_key(resolved))
+
+
 async def _run_turn(
     trigger: discord.Message,
     prompt: str,
@@ -214,12 +313,14 @@ async def _run_turn(
     notice: str = "",
     attachments: list[discord.Attachment] | None = None,
     reply: str = "",
+    reaction_event: bool = False,
 ) -> None:
     author = author or trigger.author
     channel = trigger.channel
     config = _config()
     if not _configured(config):
-        await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
+        if not reaction_event:
+            await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
         return
 
     tz_name = store.get_timezone(author.id)
@@ -227,21 +328,39 @@ async def _run_turn(
     if tz_name and tz_info is None:
         tz_name = None
 
+    bot_id = _bot.user.id if _bot and _bot.user else None
+    pending: list[PendingReaction] = []
+
     async with _channel_lock(channel.id):
         seen = store.last_seen(channel.id)
         # The agent's own replies are already in its session history.
         background = [
             m for m in store.messages_after(channel.id, seen, 40)
-            if m.id < trigger.id and not m.is_bot
+            if (m.id != trigger.id if reaction_event else m.id < trigger.id) and not m.is_bot
         ]
-        profiles = store.get_profiles({m.author_id for m in background})
+        trimmed = _trim(background, 6000)
+        bg_reactions = store.reactions_for_messages([m.id for m in trimmed])
+        speaker_ids = {author.id, *(m.author_id for m in trimmed)}
+        if trigger.author.id != bot_id:
+            speaker_ids.add(trigger.author.id)
+        memories_list = store.relevant_memories(_guild_id, speaker_ids)
+        profile_ids = (
+            speaker_ids
+            | {uid for rx in bg_reactions.values() for _, uid in rx}
+            | {mem.author_id for mem in memories_list if mem.author_id is not None}
+        )
+        profiles = store.get_profiles(profile_ids)
         context = format_context(
-            _trim(background, 6000),
+            trimmed,
             tz=tz_info,
             zone_label=tz_name or "UTC",
             profiles=profiles,
+            reactions=bg_reactions,
+            bot_id=bot_id,
         )
-        async with channel.typing():
+        memories_block = format_memories(memories_list, profiles)
+
+        async def _ask() -> str:
             images = await _read_images(attachments or [])
             turn = build_turn(
                 _discord_name(author),
@@ -254,12 +373,34 @@ async def _run_turn(
                 user_tz=tz_name,
                 tz=tz_info,
                 user_handle=author.name,
+                memories=memories_block,
+                message_id=trigger.id,
+                reaction_event=reaction_event,
             )
+            store.clear_pending_reactions(channel.id)
             try:
-                answer = await runtime.ask(channel.id, config, turn, images)
-                store.set_last_seen(channel.id, trigger.id)
+                ans = await runtime.ask(channel.id, config, turn, images)
+                if not reaction_event:
+                    store.set_last_seen(channel.id, trigger.id)
+                return ans
             except AgentError as e:
-                answer = f"something went wrong: {e}"
+                return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
+
+        if reaction_event:
+            answer = await _ask()
+        else:
+            async with channel.typing():
+                answer = await _ask()
+        pending = store.pop_pending_reactions(channel.id)
+
+    await _apply_pending_reactions(channel, trigger, pending)
+    if reaction_event and answer.strip() == NO_REPLY_TOKEN:
+        return
+    if reaction_event and NO_REPLY_TOKEN in answer:
+        cleaned = answer.replace(NO_REPLY_TOKEN, "").strip()
+        if not cleaned:
+            return
+        answer = cleaned
 
     for index, chunk in enumerate(_split(_with_notice(notice, answer))):
         if index == 0:
@@ -282,6 +423,15 @@ async def _replied_to(message: discord.Message) -> discord.Message | None:
         return await message.channel.fetch_message(reference.message_id)
     except discord.HTTPException:
         return None
+
+
+def _sync_emojis_from_guild(guild: discord.Guild | None) -> None:
+    if guild is None or guild.id != _guild_id or store is None:
+        return
+    store.sync_guild_emojis(
+        guild.id,
+        [(e.id, e.name, bool(e.animated)) for e in guild.emojis],
+    )
 
 
 class _KeyModal(discord.ui.Modal):
@@ -323,6 +473,11 @@ def setup(bot: discord.Bot) -> None:
     async def _start_reaper():
         if not _reaper.is_running():
             _reaper.start()
+        _sync_emojis_from_guild(bot.get_guild(_guild_id))
+
+    @bot.listen("on_guild_emojis_update")
+    async def _on_guild_emojis_update(guild: discord.Guild, _before, _after):
+        _sync_emojis_from_guild(guild)
 
     @bot.listen("on_message")
     async def _on_message(message: discord.Message):
@@ -374,12 +529,20 @@ def setup(bot: discord.Bot) -> None:
         prompt = prompt or "(no text, just the image)"
         reply = ""
         if parent is not None:
+            parent_rx = store.reactions_for_messages([parent.id]).get(parent.id) if parent_ok else None
+            rx_profiles = (
+                store.get_profiles({uid for _, uid in parent_rx}) if parent_rx else None
+            )
             reply = format_reply(
                 _discord_name(parent.author),
                 parent.author.id,
                 _content_of(parent) if parent_ok else None,
                 parent.author.id == _bot.user.id,
                 author_username=parent.author.name,
+                message_id=parent.id if parent_ok else None,
+                reactions=parent_rx,
+                profiles=rx_profiles,
+                bot_id=_bot.user.id,
             )
 
         allowed, notice = _can_use(message.author)
@@ -390,6 +553,102 @@ def setup(bot: discord.Bot) -> None:
             store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             store.add_message(_stored(message))
         await _run_turn(message, prompt, notice=notice, attachments=attachments, reply=reply)
+
+    @bot.listen("on_raw_reaction_add")
+    async def _on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+        if payload.guild_id != _guild_id or _bot.user is None:
+            return
+        is_self = payload.user_id == _bot.user.id
+        if not is_self and store.opt_status(payload.user_id) != "in":
+            return
+        stored_msg = store.message_by_id(payload.message_id)
+        if stored_msg is None:
+            return
+        if not stored_msg.is_bot and store.opt_status(stored_msg.author_id) != "in":
+            return
+
+        if payload.member is not None and not payload.member.bot:
+            store.upsert_profile(payload.member.id, _discord_name(payload.member), payload.member.name)
+
+        emoji = _emoji_key(payload.emoji)
+        store.add_reaction(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, emoji)
+        if is_self:
+            return
+
+        now = time.time()
+        age = now - stored_msg.created_at
+        if age > REACTION_MAX_AGE_SECONDS:
+            return
+        if payload.message_id in _reaction_engaged:
+            return
+        if now - _reaction_cooldowns.get(payload.channel_id, 0.0) < REACTION_COOLDOWN_SECONDS:
+            return
+        if _channel_lock(payload.channel_id).locked():
+            return
+
+        count = store.reaction_count(payload.message_id, emoji, exclude_user_id=_bot.user.id)
+        should_engage = (
+            (emoji == CLOCK_EMOJI and stored_msg.is_bot)
+            or (emoji == CLOCK_EMOJI and count >= 2)
+            or (stored_msg.is_bot and age <= REACTION_SELF_AGE_SECONDS and count >= 2)
+        )
+        if not should_engage:
+            return
+
+        channel = bot.get_channel(payload.channel_id)
+        if channel is None or not hasattr(channel, "fetch_message"):
+            return
+        guild = bot.get_guild(_guild_id)
+        reactor = payload.member or (guild.get_member(payload.user_id) if guild else None)
+        if reactor is None or getattr(reactor, "bot", False):
+            return
+
+        _mark_reaction_engaged(payload.message_id, now)
+        _reaction_cooldowns[payload.channel_id] = now
+
+        try:
+            target_msg = await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return
+
+        rx_list = store.reactions_for_messages([payload.message_id]).get(payload.message_id, [])
+        rx_profiles = store.get_profiles(
+            {uid for _, uid in rx_list} | {stored_msg.author_id, reactor.id}
+        )
+        rx_summary = format_reactions(rx_list, rx_profiles, _bot.user.id)
+        target_profile = rx_profiles.get(stored_msg.author_id)
+        reaction_prompt = build_reaction_prompt(
+            _discord_name(reactor),
+            reactor.id,
+            reactor.name,
+            emoji,
+            target_profile[0] if target_profile else stored_msg.author_name,
+            stored_msg.author_id,
+            target_profile[1] if target_profile else None,
+            stored_msg.is_bot,
+            stored_msg.content,
+            stored_msg.id,
+            rx_summary,
+        )
+        await _run_turn(target_msg, reaction_prompt, author=reactor, reaction_event=True)
+
+    @bot.listen("on_raw_reaction_remove")
+    async def _on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+        if payload.guild_id != _guild_id:
+            return
+        store.remove_reaction(payload.message_id, payload.user_id, _emoji_key(payload.emoji))
+
+    @bot.listen("on_raw_reaction_clear")
+    async def _on_raw_reaction_clear(payload: discord.RawReactionClearEvent):
+        if payload.guild_id != _guild_id:
+            return
+        store.clear_message_reactions(payload.message_id)
+
+    @bot.listen("on_raw_reaction_clear_emoji")
+    async def _on_raw_reaction_clear_emoji(payload: discord.RawReactionClearEmojiEvent):
+        if payload.guild_id != _guild_id:
+            return
+        store.clear_emoji_reactions(payload.message_id, _emoji_key(payload.emoji))
 
     @bot.listen("on_raw_message_edit")
     async def _on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
@@ -462,7 +721,7 @@ def setup(bot: discord.Bot) -> None:
     async def agent_optout(ctx: discord.ApplicationContext):
         store.set_opt(ctx.author.id, "out")
         await ctx.respond(
-            "you're out. deleted your stored messages, memories, timezone, and summon words. `/agent optin` to come back.",
+            "you're out. deleted your stored messages, memories, reactions, timezone, and summon words. `/agent optin` to come back.",
             ephemeral=True,
         )
 
@@ -609,7 +868,7 @@ def setup(bot: discord.Bot) -> None:
         )
 
     admin_group = bot.create_group(
-        "agentadmin", "Atelier agent owner dashboard", guild_ids=guild_ids
+        "agentadmin", "Atelier Nib admin dashboard", guild_ids=guild_ids
     )
 
     async def owner_only(ctx: discord.ApplicationContext) -> bool:
@@ -618,12 +877,18 @@ def setup(bot: discord.Bot) -> None:
         await ctx.respond("owner only", ephemeral=True)
         return False
 
+    async def admin_only(ctx: discord.ApplicationContext) -> bool:
+        if await _is_admin(ctx.author):
+            return True
+        await ctx.respond("admin only", ephemeral=True)
+        return False
+
     @admin_group.command(name="provider", description="Set the LLM provider")
     async def admin_provider(
         ctx: discord.ApplicationContext,
         name: discord.Option(str, "provider name"),
     ):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         value = name.strip()
         store.set_setting("provider", value)
@@ -635,7 +900,7 @@ def setup(bot: discord.Bot) -> None:
         ctx: discord.ApplicationContext,
         name: discord.Option(str, "model name"),
     ):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         value = name.strip()
         store.set_setting("model", value)
@@ -644,19 +909,19 @@ def setup(bot: discord.Bot) -> None:
 
     @admin_group.command(name="apikey", description="Set the LLM API key")
     async def admin_apikey(ctx: discord.ApplicationContext):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         await ctx.send_modal(_KeyModal("Set API key", "api_key", "api key"))
 
     @admin_group.command(name="exakey", description="Set an optional Exa API key for higher search limits")
     async def admin_exakey(ctx: discord.ApplicationContext):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         await ctx.send_modal(_KeyModal("Set Exa API key", "exa_api_key", "exa api key"))
 
     @admin_group.command(name="skills", description="List the skills the agent can load")
     async def admin_skills(ctx: discord.ApplicationContext):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         skills = load_skills(skill_dirs(str(_data_dir())))
         lines = [f"**{s.name}**: {s.description}"[:300] for s in skills] or ["no skills installed"]
@@ -665,11 +930,12 @@ def setup(bot: discord.Bot) -> None:
 
     @admin_group.command(name="status", description="Show agent configuration and stats")
     async def admin_status(ctx: discord.ApplicationContext):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         config = _config()
         api_key = config.api_key
         stats = store.stats()
+        admin_count = len(set(store.list_admins()) | _env_admin_ids())
         await ctx.respond(
             "\n".join(
                 [
@@ -677,10 +943,42 @@ def setup(bot: discord.Bot) -> None:
                     f"model: {config.model or 'not set'}",
                     f"api key: {'...' + api_key[-4:] if api_key else 'not set'}",
                     f"exa key: {'set' if config.exa_api_key else 'not set (keyless search, rate limited)'}",
+                    f"admins: {admin_count}",
                     f"users in: {stats['users_in']}, users out: {stats['users_out']}",
                     f"messages: {stats['messages']}, memories: {stats['memories']}",
+                    f"reactions: {stats['reactions']}, dreams: {stats['dreams']}",
                 ]
             ),
+            ephemeral=True,
+        )
+
+    @admin_group.command(name="dream", description="Consolidate channel memories now (and optionally compact)")
+    async def admin_dream(
+        ctx: discord.ApplicationContext,
+        channel: discord.Option(
+            discord.TextChannel, "channel (default: this one)", required=False
+        ),
+        compact: discord.Option(
+            bool, "also compact the session after dreaming (default: true)", default=True
+        ),
+    ):
+        if not await admin_only(ctx):
+            return
+        config = _config()
+        if not _configured(config):
+            await ctx.respond(NOT_CONFIGURED, ephemeral=True)
+            return
+        target = channel or ctx.channel
+        await ctx.defer(ephemeral=True)
+        try:
+            result = await runtime.dream(target.id, config, compact=compact)
+        except AgentError as e:
+            await ctx.followup.send(f"dream failed: {e}", ephemeral=True)
+            return
+        tok = f"{result.tokens_before} -> {result.tokens_after}" if result.tokens_after is not None else str(result.tokens_before)
+        await ctx.followup.send(
+            f"dreamed #{target.name}: +{result.saved} saved, -{result.forgotten} forgotten, "
+            f"compacted={result.compacted} (tokens: {tok})\n{result.summary[:400]}",
             ephemeral=True,
         )
 
@@ -691,7 +989,7 @@ def setup(bot: discord.Bot) -> None:
             discord.TextChannel, "channel (default: this one)", required=False
         ),
     ):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         target = channel or ctx.channel
         await ctx.defer(ephemeral=True)
@@ -700,10 +998,85 @@ def setup(bot: discord.Bot) -> None:
 
     @admin_group.command(name="export", description="Export all stored messages")
     async def admin_export(ctx: discord.ApplicationContext):
-        if not await owner_only(ctx):
+        if not await admin_only(ctx):
             return
         data = store.export_jsonl(_guild_id)
         await ctx.respond(
             file=discord.File(io.BytesIO(data), filename="atelier-messages.jsonl"),
             ephemeral=True,
         )
+
+    admins_group = admin_group.create_subgroup(
+        "admins", "Manage Atelier Nib admins"
+    )
+
+    @admins_group.command(name="add", description="Grant Atelier Nib admin access to a member (owner only)")
+    async def admins_add(
+        ctx: discord.ApplicationContext,
+        user: discord.Option(discord.Member, "Member to add as an Atelier Nib admin"),
+    ):
+        if not await owner_only(ctx):
+            return
+        if user.bot:
+            await ctx.respond("bots cannot be added as admins.", ephemeral=True)
+            return
+        if await _is_owner(user):
+            await ctx.respond(f"{user.mention} is already the owner.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        if not store.add_admin(user.id, ctx.author.id):
+            await ctx.respond(f"{user.mention} is already an Atelier Nib admin.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        await ctx.respond(f"added {user.mention} as an Atelier Nib admin.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @admins_group.command(name="remove", description="Revoke Atelier Nib admin access from a member (owner only)")
+    async def admins_remove(
+        ctx: discord.ApplicationContext,
+        user: discord.Option(discord.Member, "Member to remove from Atelier Nib admins"),
+    ):
+        if not await owner_only(ctx):
+            return
+        removed = store.remove_admin(user.id)
+        in_env = user.id in _env_admin_ids()
+        if not removed and not in_env:
+            await ctx.respond(f"{user.mention} wasn't an Atelier Nib admin.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        if removed and in_env:
+            await ctx.respond(
+                f"removed {user.mention} from stored admins (note: still listed in `ATELIER_ADMIN_IDS`).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if in_env:
+            await ctx.respond(
+                f"{user.mention} is configured via `ATELIER_ADMIN_IDS` in the environment, remove them there.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await ctx.respond(f"removed {user.mention} from Atelier Nib admins.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @admins_group.command(name="list", description="List Atelier Nib admins")
+    async def admins_list(ctx: discord.ApplicationContext):
+        if not await admin_only(ctx):
+            return
+        stored = store.list_admins()
+        env_ids = sorted(_env_admin_ids() - set(stored))
+        lines = []
+        if stored:
+            lines.append("stored admins: " + ", ".join(f"<@{uid}> (`{uid}`)" for uid in stored))
+        if env_ids:
+            lines.append("env admins (`ATELIER_ADMIN_IDS`): " + ", ".join(f"<@{uid}> (`{uid}`)" for uid in env_ids))
+        if not lines:
+            lines.append("no delegated Atelier Nib admins set (owner only).")
+        await ctx.respond("\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @admins_group.command(name="clear", description="Remove all stored Atelier Nib admins (owner only)")
+    async def admins_clear(ctx: discord.ApplicationContext):
+        if not await owner_only(ctx):
+            return
+        count = store.clear_admins()
+        if count == 0:
+            await ctx.respond("there were no stored Atelier Nib admins.", ephemeral=True)
+            return
+        await ctx.respond(f"cleared {count} stored Atelier Nib admin{'s' if count != 1 else ''}.", ephemeral=True)

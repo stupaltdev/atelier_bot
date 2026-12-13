@@ -4,10 +4,13 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+
+from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
 IDLE_SECONDS = 15 * 60
@@ -15,10 +18,12 @@ TURN_TIMEOUT = 300
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react"
 PI_FLAGS = [
     "--mode",
     "rpc",
+    "--thinking",
+    "low",
     "-nbt",
     "-ne",
     "-ns",
@@ -46,6 +51,17 @@ class RuntimeConfig:
     data_dir: str
     system_prompt: str
     skill_dirs: tuple[str, ...] = ()
+    guild_id: int = 0
+
+
+@dataclass(frozen=True)
+class DreamResult:
+    tokens_before: int
+    tokens_after: int | None
+    saved: int
+    forgotten: int
+    compacted: bool
+    summary: str
 
 
 class AgentError(Exception):
@@ -77,6 +93,50 @@ def _default_pi_bin() -> str:
     return os.environ.get("ATELIER_PI_BIN") or shutil.which("pi") or "pi"
 
 
+def _resolve_guild_id(config: RuntimeConfig) -> int:
+    if config.guild_id:
+        return config.guild_id
+    raw = os.environ.get("ATELIER_GUILD_ID", "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _memory_ids(db_path: str, guild_id: int) -> set[int]:
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            rows = conn.execute("SELECT id FROM memories WHERE guild_id=?", (guild_id,)).fetchall()
+            return {int(r[0]) for r in rows}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return set()
+
+
+def _finalize_dream_db(
+    db_path: str,
+    guild_id: int,
+    channel_id: int,
+    tokens_before: int,
+    saved: int,
+    forgotten: int,
+    summary: str,
+) -> None:
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            with conn:
+                conn.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+                conn.execute(
+                    "INSERT INTO dream_log(guild_id, channel_id, tokens_before, saved_count, forgotten_count, summary, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (guild_id, channel_id, tokens_before, saved, forgotten, summary[:500], int(time.time())),
+                )
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+
 class AgentRuntime:
     def __init__(self, pi_bin: str | None = None) -> None:
         self.pi_bin = pi_bin or _default_pi_bin()
@@ -84,6 +144,7 @@ class AgentRuntime:
         self._locks: dict[int, asyncio.Lock] = {}
         self._configs: dict[int, RuntimeConfig] = {}
         self._reaper_tasks: set[asyncio.Task] = set()
+        self._maintenance_tasks: dict[int, asyncio.Task] = {}
 
     @property
     def tools_path(self) -> str:
@@ -110,10 +171,31 @@ class AgentRuntime:
                     await self._stop_child(channel_id)
                 raise
             child.last_used = time.monotonic()
-            await self._maybe_compact(channel_id, child)
-            return text
+        self._schedule_maintenance(channel_id, child)
+        return text
+
+    async def dream(
+        self, channel_id: int, config: RuntimeConfig, *, compact: bool = True
+    ) -> DreamResult:
+        """Run a silent memory-consolidation dream pass on a channel session, then optionally compact."""
+        async with self._lock(channel_id):
+            self._configs[channel_id] = config
+            child = await self._ensure_child(channel_id, config)
+            try:
+                async with asyncio.timeout(TURN_TIMEOUT):
+                    result = await self._dream_and_compact(channel_id, child, compact=compact)
+            except TimeoutError:
+                await self._stop_child(channel_id)
+                raise AgentError("the dream pass took too long") from None
+            except AgentError:
+                if child.broken or child.proc.returncode is not None:
+                    await self._stop_child(channel_id)
+                raise
+            child.last_used = time.monotonic()
+            return result
 
     async def reset(self, channel_id: int) -> None:
+        self._cancel_maintenance(channel_id)
         async with self._lock(channel_id):
             await self._stop_child(channel_id)
             config = self._configs.get(channel_id)
@@ -123,6 +205,8 @@ class AgentRuntime:
             shutil.rmtree(Path(data_dir) / "pi" / "sessions" / str(channel_id), ignore_errors=True)
 
     async def shutdown_all(self) -> None:
+        for channel_id in list(self._maintenance_tasks):
+            self._cancel_maintenance(channel_id)
         children = list(self._children.values())
         self._children.clear()
         await asyncio.gather(*(self._terminate(child) for child in children))
@@ -139,6 +223,36 @@ class AgentRuntime:
             task = asyncio.create_task(self._terminate(child))
             self._reaper_tasks.add(task)
             task.add_done_callback(self._reaper_tasks.discard)
+
+    def _schedule_maintenance(self, channel_id: int, child: _Child) -> None:
+        existing = self._maintenance_tasks.get(channel_id)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(self._run_maintenance(channel_id, child))
+        self._maintenance_tasks[channel_id] = task
+        task.add_done_callback(lambda t: self._clear_maintenance(channel_id, t))
+
+    def _clear_maintenance(self, channel_id: int, task: asyncio.Task) -> None:
+        if self._maintenance_tasks.get(channel_id) is task:
+            self._maintenance_tasks.pop(channel_id, None)
+
+    def _cancel_maintenance(self, channel_id: int) -> None:
+        task = self._maintenance_tasks.pop(channel_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _run_maintenance(self, channel_id: int, child: _Child) -> None:
+        try:
+            async with self._lock(channel_id):
+                if self._children.get(channel_id) is not child:
+                    return
+                if child.broken or child.proc.returncode is not None:
+                    return
+                await self._maybe_compact(channel_id, child)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def _ensure_child(self, channel_id: int, config: RuntimeConfig) -> _Child:
         child = self._children.get(channel_id)
@@ -172,9 +286,11 @@ class AgentRuntime:
         env.update(FORCED_ENV)
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         env["ATELIER_DB"] = config.db_path
+        env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SKILL_DIRS"] = os.pathsep.join(config.skill_dirs)
-        if "ATELIER_GUILD_ID" in os.environ:
-            env["ATELIER_GUILD_ID"] = os.environ["ATELIER_GUILD_ID"]
+        guild_id = _resolve_guild_id(config)
+        if guild_id:
+            env["ATELIER_GUILD_ID"] = str(guild_id)
         if config.exa_api_key:
             env["EXA_API_KEY"] = config.exa_api_key
 
@@ -255,13 +371,60 @@ class AgentRuntime:
             raise AgentError("the agent did not answer")
         return text
 
+    async def _dream_and_compact(
+        self, channel_id: int, child: _Child, *, compact: bool = True
+    ) -> DreamResult:
+        stats = await self._request(child, {"type": "get_session_stats"})
+        raw_tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
+        tokens_before = int(raw_tokens) if isinstance(raw_tokens, (int, float)) else 0
+        guild_id = _resolve_guild_id(child.config)
+        before_ids = _memory_ids(child.config.db_path, guild_id)
+
+        summary = await self._prompt(child, DREAM_PROMPT)
+        after_ids = _memory_ids(child.config.db_path, guild_id)
+        saved = len(after_ids - before_ids)
+        forgotten = len(before_ids - after_ids)
+
+        compacted = False
+        tokens_after: int | None = None
+        if compact:
+            try:
+                res = await self._request(
+                    child,
+                    {"type": "compact", "customInstructions": COMPACT_INSTRUCTIONS},
+                )
+                compacted = True
+                after = (res.get("data") or {}).get("estimatedTokensAfter")
+                if isinstance(after, (int, float)):
+                    tokens_after = int(after)
+            except AgentError:
+                pass
+
+        _finalize_dream_db(
+            child.config.db_path,
+            guild_id,
+            channel_id,
+            tokens_before,
+            saved,
+            forgotten,
+            summary,
+        )
+        return DreamResult(
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            saved=saved,
+            forgotten=forgotten,
+            compacted=compacted,
+            summary=summary,
+        )
+
     async def _maybe_compact(self, channel_id: int, child: _Child) -> None:
         try:
             async with asyncio.timeout(TURN_TIMEOUT):
                 stats = await self._request(child, {"type": "get_session_stats"})
                 tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
                 if isinstance(tokens, (int, float)) and tokens > COMPACT_AT_TOKENS:
-                    await self._request(child, {"type": "compact"})
+                    await self._dream_and_compact(channel_id, child, compact=True)
         except TimeoutError:
             await self._stop_child(channel_id)
         except AgentError:

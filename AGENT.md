@@ -2,9 +2,9 @@
 
 Atelier is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
-[punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3). The model only has
-`web_search`, `web_fetch`, `load_skill` and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
-No files, no shell. It can read images and sees the message being replied to.
+[punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
+`web_search`, `web_fetch`, `load_skill`, `react`, and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
+No files, no shell. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
 
@@ -14,7 +14,7 @@ No files, no shell. It can read images and sees the message being replied to.
 4. In the Discord developer portal, enable the **Message Content** and **Server Members** privileged
    intents for the bot.
 5. Copy `.env.example` to `.env` and fill it in:
-   - `DISCORD_TOKEN`, `ATELIER_GUILD_ID` (required), `ATELIER_OWNER_ID` (optional)
+   - `DISCORD_TOKEN`, `ATELIER_GUILD_ID` (required), `ATELIER_OWNER_ID` (optional), `ATELIER_ADMIN_IDS` (optional comma-separated user IDs)
    - `ATELIER_DATA_DIR` (optional, default `./data`)
    - `ATELIER_PROVIDER` / `ATELIER_MODEL` / `ATELIER_API_KEY` / `EXA_API_KEY` (optional fallbacks)
 6. Run: `set -a && . ./.env && set +a && .venv/bin/python bot.py` (nothing loads `.env` automatically).
@@ -29,15 +29,17 @@ No files, no shell. It can read images and sees the message being replied to.
 - `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`.
 - First use opts a member in automatically. Opted-out members are not stored and cannot use the bot.
 
-## Owner dashboard
+## Admin dashboard
 
-`/agentadmin` (ephemeral, owner only):
+`/agentadmin` (ephemeral, owner + delegated Nib admins):
 
 - `provider name:...` / `model name:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
-- `status` (provider, model, key tail, exa key, stats)
+- `status` (provider, model, key tail, exa key, admin count, stats including dreams & reactions)
 - `skills` (installed skills)
+- `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
 - `reset channel:...` (fresh session for a channel)
 - `export` (download every stored message as `atelier-messages.jsonl`)
+- `admins add|remove|clear` (owner only: delegate or revoke `/agentadmin` access for contributors) and `admins list` (owner + admins)
 
 Changing provider, model or keys stops every child process (including one mid-turn) so the next turn uses the new config.
 Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/agent/auth.json` (mode 0600).
@@ -49,14 +51,15 @@ plus optional `.md`/`.txt` reference files. Their names and descriptions go into
 loads one with the `load_skill` tool when a message matches. `load_skill` can only read `.md`/`.txt` files
 inside skill folders, nothing else on disk.
 
-- Bundled: `atelier_agent/skills/` (ships `slang`: AAVE grammar and words, queer/ballroom/drag slang).
+- Bundled: `atelier_agent/skills/` (ships `atelier`: Atelier server lore, members, projects, culture, design references, and house slang).
 - Your own: `data/skills/<name>/SKILL.md` (or under `ATELIER_DATA_DIR`). Same name overrides a bundled skill.
 - `/agentadmin skills` lists what's installed. New skills apply on the next turn, no restart needed.
 
 ## Privacy model
 
 - Opt-in by use. Only members who used the agent have their messages stored.
-- Opting out deletes that member's stored messages and memories, and blocks further use.
+- Opting out deletes that member's stored messages, memories, reactions, timezone, and summon words, and blocks further use.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
-- Sessions are compacted at ~100k context tokens.
+- **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
+- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for hall-of-fame clockboard messages) and can engage (with per-channel cooldown and `[NO_REPLY]` opt-out) when people clock its messages or build clockboard momentum in chat.

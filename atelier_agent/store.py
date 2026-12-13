@@ -53,6 +53,47 @@ CREATE TABLE IF NOT EXISTS user_summon_words (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, word)
 );
+CREATE TABLE IF NOT EXISTS message_reactions (
+  message_id INTEGER NOT NULL,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  emoji TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS message_reactions_msg ON message_reactions(message_id);
+CREATE TABLE IF NOT EXISTS pending_reactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  target_message_id INTEGER,
+  emoji TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_reactions_channel ON pending_reactions(channel_id, id);
+CREATE TABLE IF NOT EXISTS guild_emojis (
+  guild_id INTEGER NOT NULL,
+  emoji_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  animated INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (guild_id, emoji_id)
+);
+CREATE TABLE IF NOT EXISTS dream_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  tokens_before INTEGER NOT NULL,
+  saved_count INTEGER NOT NULL DEFAULT 0,
+  forgotten_count INTEGER NOT NULL DEFAULT 0,
+  summary TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_admins (
+  user_id INTEGER PRIMARY KEY,
+  added_by INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
 """
 
 # External-content FTS5 tables need these to stay in sync with their source table.
@@ -93,6 +134,22 @@ class StoredMessage:
     is_bot: bool
 
 
+@dataclasses.dataclass(frozen=True)
+class StoredMemory:
+    id: int
+    author_id: int | None
+    content: str
+    created_at: int
+
+
+@dataclasses.dataclass(frozen=True)
+class PendingReaction:
+    id: int
+    channel_id: int
+    target_message_id: int | None
+    emoji: str
+
+
 class Store:
     def __init__(self, path: str | os.PathLike) -> None:
         self.path = os.path.abspath(os.fspath(path))
@@ -120,6 +177,10 @@ class Store:
                 (user_id, status, int(time.time())),
             )
             if status == "out":
+                self._db.execute(
+                    "DELETE FROM message_reactions WHERE user_id=? OR message_id IN (SELECT id FROM messages WHERE author_id=?)",
+                    (user_id, user_id),
+                )
                 self._db.execute("DELETE FROM messages WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM memories WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
@@ -143,12 +204,22 @@ class Store:
                 ),
             )
 
+    def message_by_id(self, message_id: int) -> StoredMessage | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id, guild_id, channel_id, channel_name, author_id, author_name, content,"
+                " created_at, is_bot FROM messages WHERE id=?",
+                (message_id,),
+            ).fetchone()
+        return StoredMessage(*row[:8], bool(row[8])) if row else None
+
     def edit_message(self, message_id: int, content: str) -> None:
         with self._lock, self._db:
             self._db.execute("UPDATE messages SET content=? WHERE id=?", (content, message_id))
 
     def delete_message(self, message_id: int) -> None:
         with self._lock, self._db:
+            self._db.execute("DELETE FROM message_reactions WHERE message_id=?", (message_id,))
             self._db.execute("DELETE FROM messages WHERE id=?", (message_id,))
 
     def messages_after(self, channel_id: int, after_id: int, limit: int) -> list[StoredMessage]:
@@ -231,6 +302,183 @@ class Store:
             )
         return cur.rowcount
 
+    def is_admin(self, user_id: int) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM agent_admins WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return row is not None
+
+    def list_admins(self) -> list[int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT user_id FROM agent_admins ORDER BY created_at, user_id"
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def add_admin(self, user_id: int, added_by: int) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO agent_admins(user_id, added_by, created_at) VALUES (?, ?, ?)",
+                (user_id, added_by, int(time.time())),
+            )
+        return cur.rowcount > 0
+
+    def remove_admin(self, user_id: int) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM agent_admins WHERE user_id=?", (user_id,)
+            )
+        return cur.rowcount > 0
+
+    def clear_admins(self) -> int:
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM agent_admins")
+        return cur.rowcount
+
+    def relevant_memories(
+        self,
+        guild_id: int,
+        user_ids: Iterable[int],
+        *,
+        per_turn_user_limit: int = 8,
+        server_limit: int = 6,
+    ) -> list[StoredMemory]:
+        ids = list(dict.fromkeys(user_ids))
+        with self._lock:
+            rows: list[tuple] = []
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                rows.extend(
+                    self._db.execute(
+                        f"SELECT m.id, m.author_id, m.content, m.created_at FROM memories m"
+                        f" LEFT JOIN users u ON u.user_id = m.author_id"
+                        f" WHERE m.guild_id=? AND m.author_id IN ({placeholders})"
+                        f" AND (u.status IS NULL OR u.status != 'out')"
+                        f" ORDER BY m.id DESC LIMIT ?",
+                        (guild_id, *ids, per_turn_user_limit),
+                    ).fetchall()
+                )
+            rows.extend(
+                self._db.execute(
+                    "SELECT id, author_id, content, created_at FROM memories"
+                    " WHERE guild_id=? AND author_id IS NULL"
+                    " ORDER BY id DESC LIMIT ?",
+                    (guild_id, server_limit),
+                ).fetchall()
+            )
+        seen: set[int] = set()
+        result: list[StoredMemory] = []
+        for row in rows:
+            if row[0] not in seen:
+                seen.add(row[0])
+                result.append(StoredMemory(*row))
+        return result
+
+    def record_dream(
+        self,
+        guild_id: int,
+        channel_id: int,
+        tokens_before: int,
+        saved_count: int,
+        forgotten_count: int,
+        summary: str,
+    ) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO dream_log(guild_id, channel_id, tokens_before, saved_count, forgotten_count, summary, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (guild_id, channel_id, tokens_before, saved_count, forgotten_count, summary[:500], int(time.time())),
+            )
+
+    def add_reaction(
+        self, message_id: int, guild_id: int, channel_id: int, user_id: int, emoji: str
+    ) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO message_reactions(message_id, guild_id, channel_id, user_id, emoji, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (message_id, guild_id, channel_id, user_id, emoji, int(time.time())),
+            )
+
+    def remove_reaction(self, message_id: int, user_id: int, emoji: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?",
+                (message_id, user_id, emoji),
+            )
+
+    def clear_message_reactions(self, message_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM message_reactions WHERE message_id=?", (message_id,))
+
+    def clear_emoji_reactions(self, message_id: int, emoji: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM message_reactions WHERE message_id=? AND emoji=?",
+                (message_id, emoji),
+            )
+
+    def reactions_for_messages(
+        self, message_ids: Iterable[int]
+    ) -> dict[int, list[tuple[str, int]]]:
+        ids = list(dict.fromkeys(message_ids))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT r.message_id, r.emoji, r.user_id FROM message_reactions r"
+                f" LEFT JOIN users u ON u.user_id = r.user_id"
+                f" WHERE r.message_id IN ({placeholders})"
+                f" AND (u.status IS NULL OR u.status != 'out')"
+                f" ORDER BY r.created_at, r.user_id",
+                ids,
+            ).fetchall()
+        grouped: dict[int, list[tuple[str, int]]] = {}
+        for message_id, emoji, user_id in rows:
+            grouped.setdefault(message_id, []).append((emoji, user_id))
+        return grouped
+
+    def reaction_count(self, message_id: int, emoji: str, *, exclude_user_id: int | None = None) -> int:
+        with self._lock:
+            if exclude_user_id is not None:
+                row = self._db.execute(
+                    "SELECT count(*) FROM message_reactions WHERE message_id=? AND emoji=? AND user_id!=?",
+                    (message_id, emoji, exclude_user_id),
+                ).fetchone()
+            else:
+                row = self._db.execute(
+                    "SELECT count(*) FROM message_reactions WHERE message_id=? AND emoji=?",
+                    (message_id, emoji),
+                ).fetchone()
+        return int(row[0]) if row else 0
+
+    def pop_pending_reactions(self, channel_id: int) -> list[PendingReaction]:
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "SELECT id, channel_id, target_message_id, emoji FROM pending_reactions"
+                " WHERE channel_id=? ORDER BY id",
+                (channel_id,),
+            ).fetchall()
+            if rows:
+                self._db.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+        return [PendingReaction(*row) for row in rows]
+
+    def clear_pending_reactions(self, channel_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+
+    def sync_guild_emojis(self, guild_id: int, emojis: Iterable[tuple[int, str, bool]]) -> None:
+        items = [(guild_id, eid, name, int(animated)) for eid, name, animated in emojis]
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM guild_emojis WHERE guild_id=?", (guild_id,))
+            if items:
+                self._db.executemany(
+                    "INSERT INTO guild_emojis(guild_id, emoji_id, name, animated) VALUES (?, ?, ?, ?)",
+                    items,
+                )
+
     def get_setting(self, key: str) -> str | None:
         with self._lock:
             row = self._db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -282,9 +530,13 @@ class Store:
             )
             messages = self._db.execute("SELECT count(*) FROM messages").fetchone()[0]
             memories = self._db.execute("SELECT count(*) FROM memories").fetchone()[0]
+            reactions = self._db.execute("SELECT count(*) FROM message_reactions").fetchone()[0]
+            dreams = self._db.execute("SELECT count(*) FROM dream_log").fetchone()[0]
         return {
             "users_in": users.get("in", 0),
             "users_out": users.get("out", 0),
             "messages": messages,
             "memories": memories,
+            "reactions": reactions,
+            "dreams": dreams,
         }
