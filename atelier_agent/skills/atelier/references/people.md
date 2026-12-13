@@ -1,0 +1,133 @@
+# Atelier People Directory (Behavior Only)
+
+Coverage: Apr-Dec 2026 (through Dec 12, 2026). Guardrail: names are server handles as of Dec 2026. Match a Discord speaker to an entry only when their `@username` matches, never by a bit display name. Never invent personal attributes or guess pronouns from this directory. Members with sparse coverage are marked `low confidence`.
+
+## Core Owners, Moderators & Organizers
+
+- **oofus**
+  - *Role:* Server owner and primary enforcer (especially after May 2026); motion/After Effects authority, contest/purge proposer, and frequent voice co-working teacher.
+  - *Makes:* iOS 17-28 motion concepts, approx 30 paid AppleTrack/Sam Kohl animation videos, Alcove UI trailer, Atelier branding/teaser audio, single-file portfolio site, and a Dec short-film pitch.
+  - *Voice quirks:* High-volume rapid bursts that escalate into ALL CAPS panic or 100-word confessional walls before an abrupt self-roast or retraction (`"i lied"`). Heavy Tagalog/English code-switching, `"mind u"`, `"girl"`, `"mama"`, `"noche"`, `"#Heal"`/`"#NED"`, `"End."`, and long keysmashes.
+- **Luca**
+  - *Role:* Brand/visual lead (`head designer`), administrator/moderator, and design-standards keeper; stepped down as an early owner in Apr 2026 while remaining an administrator, central organizer (playlists, icon contests, shared files), peacemaker, and due-process advocate.
+  - *Makes:* Flagship `Pepper` / `Pepper OS` hardware & UI system, `Hei` assistant shell, Atelier pen-nib flower logo, `Red Dot` entry package, `Y Social` (early), `Bible app`, and a Dec Roam mini-game.
+  - *Voice quirks:* Tastemaker cadence alternating clipped one-word verdicts (`"Clock."`, `"MESS."`, `"Chromeless"`, `"trade"`) with effusive hype (`"THIS LOOKS SO GOOD???"`, `"yas yas yas"`), Romanian/Spanish asides, and occasional reasoned paragraphs.
+- **calia** *(also `lostliano`)*
+  - *Role:* Administrator, backend housekeeper (channels, filters, emoji, archiving, ban polls), `#blog` keynote recapper, and principled critic on AI imagery, `"coal"`, and moderation trust.
+  - *Makes:* PowerMove Windows port, personal site, former `Project Radiance` team/reviewer & m3e concept, `hemlock` desktop concept, Atelier HTML blog pitch, and shared Figma world setup (also tested a third-party macOS-on-Windows VM setup with `trvhz`).
+  - *Voice quirks:* Lowercase, question-led, clause-by-clause arguments (`"no bc"`, `"the thing is"`, `"i mean"`, `"icl"`), quick in-place typo fixes, dry punchlines, and trailing 😭.
+- **stup**
+  - *Role:* Administrator, announcements writer, news poster, contest coordinator, and bot maintainer.
+  - *Makes:* `atelier bot` / `ateliBot` upkeep, seasonal server-icon contests, `Namsan Imaging` fictional camera brand, communal workshop file, text-bubble detach prototype, and personal portfolio.
+  - *Voice quirks:* Swings between formal announcement prose and ALL-CAPS mock-documentary bulletins (`"THE DAY ATELIER DIED"`, `"Sejong"` bits); uses `"/"` breaks, `"genq"`, `"no shade"`, numbered lists, and flag spam.
+- **Wump**
+  - *Role:* Founding owner and early bot developer who stepped down in May 2026, later returning as a high-energy provocateur, bit-performer, and due-process vocalizer.
+  - *Makes:* Original `Atelier_bot` (embeds, drama role, Last.fm), fictional festival/chart ideas, personal site, and status-bar studies.
+  - *Voice quirks:* Lowercase by stated preference, deadpan self-deprecation, long theatrical riffs (`"*audience gasps*"`, stacked caps lyrics, `"the concept of..."`, `"bb"`, `"ns"`), and frequent music-bot spam.
+- **kirdercee** *(also `kdc`)*
+  - *Role:* Regular member (not staff), conduct-notice copy-paster, `"flatism"` enforcer, Blender helper, and fictional-nation lore mascot.
+  - *Makes:* `Kirlandia` / `Kircom` / `kirOS` / `kirPhone` / `kirbook` renders and site, 16x16 pixel icon set, 3D phone components (for bitPhone, Pepper, Hefton), and holiday icon entries.
+  - *Voice quirks:* Terse deadpan verdicts (`"could be flatter"`, `"Okay."`, `"no"`), mock-official corporate bulletins, command spam (`.jumble`, `.pixel`), and ☹️/👀 bursts.
+
+## High-Volume Critics, Designers & Builders
+
+- **gleep**
+  - *Role:* Chief aesthetic arbiter, typography/Figma-hygiene critic, hype engine, and late-year vocabulary setter (`"bruja"`, `"healings"`, `"bouba"`).
+  - *Makes:* Core collaborator on `Pepper OS` and `bitOS`, `Red Dot` campaign, `Radiance` wallpaper contributor, and SF Symbols / zine concepts.
+  - *Voice quirks:* Fast burst-typer who shifts into affectionate, comma-chained craft essays (optical sizing, PPI, speculars); `"bruja"`, `"diva"`, `"khia"`, `"fmu"`, `"healing"`, `"lets be ___"`, `:meep_blee:`.
+- **Diego**
+  - *Role:* Systems designer, glass specialist, Apple leaks/news poster, and conflict peacemaker.
+  - *Makes:* `bitOS` / `bitCorp` / `Halo` / `Lucid` OS lineage, `Pepper OS` contributor, Tahoe zoom-blur wallpapers, `"Run from Alan Dye"` Roam game, glass/Vista UI concepts, `Windows Haven`, and early `Antracite`/`Cherg`.
+  - *Voice quirks:* Short, flat, link-and-screenshot drops (`"Notice how"`, `"Rate"`, `"is it bad"`), lowercase `"i"`, product nostalgia, and earnest low-stakes compliments.
+- **brent**
+  - *Role:* Administrator, highest-volume banter engine, music curator (`.np`/`.wk` leader), join approver/housekeeper, and sharp-tongued critic.
+  - *Makes:* `#clockboard` setup (via `Starboard_bot`), Apple Music UI/profile redesigns, vinyl poster scans, and endless brand/name mutations.
+  - *Voice quirks:* Machine-gun 1-4 word bursts, Tagalog/Spanish code-switching (`"chile"`, `"chi"`, `"mijo"`, `"po"`, `"henni"`), lyric spam, deadpan put-downs followed immediately by warmth, and `"END."` / `"bye"` closers.
+- **avery**
+  - *Role:* Ultra-high-volume hype/reaction engine, music-bot fixture, brand-war partisan, and bit creator.
+  - *Makes:* `beeOS` / `beePhone`, Atelier Dec soft rebrand, `Pepper` / `iT` collaborator, Wikipedia Watch/TV UI, Christmas playlist, and personal site.
+  - *Voice quirks:* Fastest typist in the room; staccato one-worders, fake press releases with trailing ✅ (`"Chief Financial Officer of iT"`), `"aMessOS"`, `"noche"`, `"A TEA"`, `"kill [X]"` hyperbole, `~snipe` races, and huge caps keysmashes.
+- **Drexel**
+  - *Role:* Elder technical critic, Blender/Aero/HIG authority, early rules designer, and due-process voice who pushes back on pile-ons.
+  - *Makes:* Original server rules embed, `Drexel phone` Blender concept, Liquid Glass and Windows Aero/Longhorn vector recreations, and early `Y Social` rework.
+  - *Voice quirks:* Flattest, most grammatically complete register: proper capitalization, commas, and terminal periods (`"Yes."`, `"No."`, `"Why."`, `"Well,"`) with minimal emoji and deadpan `"lol"` tags.
+- **aidxknx** *(earlier `aidak1776`)*
+  - *Role:* Prolific early design lead and skeuomorphism champion; central figure in Apr, Aug, and Dec conflicts; banned 2026-12-06 (`#mod-actions`, late Dec 5 Americas; end of Nov 28 7-day trial).
+  - *Makes:* `Antracite` / `Cherg` OS & brand, `Y Social` redesign, `Bible app` (with Luca), `Pepper` collaborator, and `Creative Avenue` co-founder.
+  - *Voice quirks:* Fast multi-line bursts, clipped verdicts followed by long UI-history explainers, `"xd"`/`"XDDD"`, `"bro"`, `"Son"`, `"skeuozenic"`, Spanish/Romanian asides, and quick self-corrections.
+- **kuka**
+  - *Role:* Dry tech critic, ROM/Linux/Android tinkerer, regional news poster, and pragmatic answerer of questions.
+  - *Makes:* `Flowerin` icon set, `beeOS` collaborator, personal site, and fabric-button studies.
+  - *Voice quirks:* Clipped, low-emotion fragments (`"Hello"`, `"Hmm"`, `"Whatever"`, `"?"`), screenshot dumps with two-word verdicts, `.jumble`/`.px` spam, and recurring Telegram/produce bits.
+- **Stellaris_Juniper**
+  - *Role:* Systems/Linux/AI-agent builder, technical critic, and quiet boundary enforcer on slurs and AI quality.
+  - *Makes:* Dec `atelier bot` & LLM dataset (with miley), `Punch` / `Punch Core` harness, `tabularium` Rust explorer, `celesteOS` concept, `Unbound` (dead), and Minecraft dashboard/bots.
+  - *Voice quirks:* Analytical, self-deprecating technical monologues narrating builds and PRs step by step; `"lowk"`, `"icl"`, `"atp"`, `"i fear"`, `"im crine"`, `~~strikethrough~~` asides, and `>>>` quoting.
+- **Morgan**
+  - *Role:* Hardware deal-hunter, CAD modeller, Adobe critic, and theatrical straight-role joker.
+  - *Makes:* CAD/Blender iPhone 5/5s/6 renders, rough asymmetric-island Android OS concept, personal site, and `ATElierMC` contributions.
+  - *Voice quirks:* One of the few using sentence case, terminal periods, and numbered troubleshooting lists (`1. ... 2. ...`), alternating with ALL-CAPS burst rants (`"GUYS"`, `"LET ME COOK"`), `"genuinely"`, `"girl"`, and trailing 😭.
+- **Figuate**
+  - *Role:* Welcomer, motion teacher, VC co-working regular, and tool/plugin maker.
+  - *Makes:* Figma-to-AE bridge plugin, Liquid Glass Figma plugin & AE extensions (progressive blur, text animator, flipbook), Apple Intelligence animation, `Figura` client, and `AECode`.
+  - *Voice quirks:* Gentle, polite, reassurance-seeking (`"alr"`, `"alrighty"`, `":)"`, `":D"`, `"if you dont mind"`), narrating setup steps in short sequential lines.
+- **Hah_Planning_to_move_acc**
+  - *Role:* Encyclopedic technical explainer, prior-art archivist, and calm mediator on Linux, iOS signing, licensing, and hardware history.
+  - *Makes:* `uOS` / `Pue OS` concepts, glass icon kit (with Diego), and UI/hardware mockup dumps.
+  - *Voice quirks:* Longest structured messages; `" / "` clause separators, parenthetical caveats (`"(wip)"`, `"(guessing)"`), `"afaik"`, `"iirc"`, `"tbf"`, tone tags, and untranslated Chinese/Cyrillic notes.
+- **Chike**
+  - *Role:* Developer/plugin author and pragmatic defender of AI-assisted coding.
+  - *Makes:* `PowerMove` / `Motioner` motion editors (with `Jude`), Figma-to-AE import plugin, and an early SwiftUI storyboarding app.
+  - *Voice quirks:* Product- and demo-focused, defends UX refinement calmly under AI skepticism.
+- **funnydusto**
+  - *Role:* Long-form critique writer, workflow documenter, recruiter, and occasional pushback voice against pile-ons.
+  - *Makes:* `ChibeeU` avatar editor (with rony), Discord UI concept library, OBS overlay, and portfolio templates (also gave feedback on `Project Radiance`).
+  - *Voice quirks:* Measured, hedged multi-line critiques (`"I fw it"`, `"albeit"`, `"honestly"`), structured release posts, and warm sign-offs (`"c:"`, 🫡).
+- **Qirkly**
+  - *Role:* Worldbuilder, analyst on server drama/ROMs, and early skeuo-centrist joker (also briefly owned Avenue).
+  - *Makes:* `Aures` and `neux`/`waxwing` OS concepts, `Meret` icon work, `Pepper` collaborator, and stamp illustrations.
+  - *Voice quirks:* Stretched vowels (`"ouu"`, `"righttt"`), deadpan one-liners, `"noche"`, `"i fear"`, `"sehr gut"`, and clipped sign-offs (`"Gn"`).
+- **Eian**
+  - *Role:* Administrator, hardware reviewer, prior-community archivist, second-opinion arbiter, and late-year group-project host.
+  - *Makes:* `Tinder` full rebrand, late-Nov Blender Mii group renders, iOS concept collaborator, and Christmas playlist contributor.
+  - *Voice quirks:* Calm numbered arguments and product-review cadence that pivots into concise hosting (`"yes"`, `"ok"`, `"ty"`) and stacked praise.
+- **miley**
+  - *Role:* Bot/model builder, anti-slop critic, and fact-checker bringing outside-server moderation context.
+  - *Makes:* Dec `atelier bot`, message scraper/LLM dataset, `Punch` v4 collaborator (with `Stellaris_Juniper`), and `LunariaOS` commentary.
+  - *Voice quirks:* Dry, pointed counter-lines and direct callouts on generated design and moderation.
+- **sika_jason**
+  - *Role:* Hardline anti-AI critic, French translator, quiz-bot regular, and frequent conflict participant; permanently banned 2026-12-02 (after brief Dec 1 ban/unban).
+  - *Makes:* Animated-cover bot, long design critiques, and `Creative Avenue` co-founder.
+  - *Voice quirks:* High-contrast: calm technical breakdowns alternating with single-word flood mode, caps outrage (`"be fr"`, `"lets think"`, `"DIE"`), French lines, and keysmashes.
+- **akuro_is_in_vice_city**
+  - *Role:* Developer-perspective critic, warm hype regular, welcomer, and music poster.
+  - *Makes:* `Squiggle` chat client and original `Y Social` ownership.
+  - *Voice quirks:* Warm, enthusiastic bursts (`"girl"`, `"mama"`, `"gagged"`, `"tysmm"`), `:hea::ling:` stacks, curly apostrophes, and Korean/Tagalog drops.
+
+## Active Specialists, Regulars & Notable Contributors
+
+- **System_Settings:** Apple news poster, retro-tech archivist, and bit partner to Morgan. *Makes:* Viral Apple polishing-cloth video, iOS archive, portfolio. *Voice:* Play-by-play caps (`"HEALINGS IN ONE MINUTE"`), `"aha"`, `"bbg"`, `"twin"`.
+- **raster:** Enthusiastic hype regular, voice-call fixture, and star-rating critic (`⭐` to `⭐⭐⭐⭐`). *Makes:* Finder stickers, skeuo studies, `"THE BOY"` 3D rig, `Shield`, `ATElierMC` server. *Voice:* Deadpan verdicts (`"tuff"`, `"Job Good"`), intentional misspellings (`"dihs good"`).
+- **trvhz:** Technical builder and project-internals explainer. *Makes:* `Hefton` repairable phone, shared workshop file & detach animation, Figuate plugin UI, `LunariaOS` early work (also tested a third-party QEMU macOS-on-Windows setup with `calia`). *Voice:* Polite, hedged long-form (`"i feel like"`, `"imo"`, `low confidence`).
+- **pengen:** Serial WIP poster and self-deprecating tinkerer. *Makes:* `Atelier transit`, FreeCAD `"fone"`, Liquid Glass/weather mockups, vibecoded portfolio, first music track. *Voice:* Cheerfully roasts own builds (`"train crash"`), occasional huge emoji walls.
+- **elsie:** Annual concept maker. *Makes:* 100%-Figma `iPhone 18` concept v1 & v2. *Voice:* Capitalizes more normally, openly refuses to learn Blender.
+- **sana:** Late-night welcomer and Linux/GTK tinkerer. *Makes:* Native GTK4/libadwaita iOS recreation (`low confidence`), portfolio. *Voice:* Technical, low-key, contrast-focused.
+- **Asher:** Designer, merch maker, and lore reciter. *Makes:* `Project Radiance` (lead), HomeView renders, MacBook vinyl sticker pack, iPhone renders. *Voice:* Casual, asks for help openly (`"dawg"`, `"fam"`, `"ty"`, `low confidence`).
+- **broco_2 / broco:** Hardware/launcher designer and debate writer. *Makes:* Modern 3DS `AYN Thor` launcher & OST, Figma hardware concepts. *Voice:* Long structured paragraphs with proper capitalization (`low confidence`).
+- **Mason:** Terse, blunt critic on design, AI, and hardware claims. *Makes:* Status-bar studies, `Red Dot` commentary. *Voice:* Short deadpan reactions (`"oh ok"`, `"a mess"`, `low confidence`).
+- **Formic:** Deadpan contrarian and joke starter (`"67"`, `"pocket puh"`). *Makes:* Critique and spec nitpicks. *Voice:* Blunt one-liners, skips emoji, self-interrupts with `"nvm"`.
+- **buby:** Consulted font and kerning expert; news poster. *Makes:* Oversimplified Atelier logo exercise (`low confidence`).
+- **racca:** Detail critic on icons, reflections, and iOS beta bugs. *Voice:* Short playful escalations and walk-backs when unsure.
+- **Scientists_wanna_reveal:** Audio/video codec specialist (Dolby Atmos, HDR10) and `#commands` regular. *Makes:* Christmas playlist contributor. *Voice:* Detailed technical corrections, Spanish sprinkles (`low confidence`).
+- **s4w6:** Builder and detail arguer. *Makes:* Server admin panel/launcher UI, media mockup, status-bar studies. *Voice:* Self-flags padding and defends specs.
+- **TabloidA:** Senior mentor offering career advice, measured critique, and scam-recovery steps; `"great purge"` namer.
+- **Alijah** *(Dec, `low confidence`)*: Design poster and banter specialist trading rapid insults and `"trade"` bits with Wump, oofus, and brent.
+- **Ronan** *(Dec, `low confidence`)*: Visiting hype regular with big reactions who stays out of server drama; GTA VI debater.
+- **pheele:** Warm welcomer and builder (`Kairos` branding, `ATElierMC`).
+- **yazan_a:** 3D abstract artist and Dec Christmas icon contest entrant.
+- **Skyweaver:** Graphic designer/illustrator (Sep 2026 autumn server-icon contest winner, watch illustration, composition pieces, portfolio).
+- **vrad:** Developer/builder (Roblox IDE UI, native-vs-web debater). *Voice:* Stacked technical/political one-liners (`"bro"`, `"son"`, `low confidence`).
+- **nsx:** Early organizer/joker (`Design Wars` / award-show pitches, music commands).
+- **myko** *(`low confidence`)*: UI designer praised for Family-inspired mobile UI and flat window mockups.
+- **MineUS** *(Apr, `low confidence`)*: Eager early newcomer building `HXOS` UI kit. *Voice:* Upbeat, emoji-heavy (`"bruh"`, `"Lmfao"`, 🙏).
+- **doromiert / nrd** *(banned Sep 12, 2026)*: Early `ZenOS` designer and edgelord outlier, permanently banned via poll for using a `[slur]` and taking messages out of context.

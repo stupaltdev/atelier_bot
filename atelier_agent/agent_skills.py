@@ -17,7 +17,7 @@ class Skill:
 
 def skill_dirs(data_dir: str) -> tuple[str, ...]:
     """Bundled skills, then the owner's own in <data_dir>/skills. A later folder with the same name wins."""
-    return tuple(str(d) for d in (BUNDLED_DIR, Path(data_dir) / "skills") if d.is_dir())
+    return tuple(str(d.resolve()) for d in (BUNDLED_DIR, Path(data_dir) / "skills") if d.is_dir())
 
 
 def load_skills(dirs: tuple[str, ...]) -> list[Skill]:

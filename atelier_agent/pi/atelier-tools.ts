@@ -11,12 +11,21 @@ if (!dbPath) throw new Error("ATELIER_DB is not set");
 const rawGuildId = process.env.ATELIER_GUILD_ID ?? "";
 if (!/^\d+$/.test(rawGuildId)) throw new Error("ATELIER_GUILD_ID is not set");
 const guildId = BigInt(rawGuildId);
+const rawChannelId = process.env.ATELIER_CHANNEL_ID ?? "";
+const channelId = /^\d+$/.test(rawChannelId) ? BigInt(rawChannelId) : null;
 
 const db = new DatabaseSync(dbPath);
 db.exec("PRAGMA busy_timeout=5000");
 db.exec(
   "CREATE TABLE IF NOT EXISTS user_profiles (user_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL, username TEXT NOT NULL, updated_at INTEGER NOT NULL)",
 );
+db.exec(
+  "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL)",
+);
+db.exec(
+  "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
+);
+const MAX_REACTIONS_PER_TURN = 2;
 
 // Skill folders the bot passes in. load_skill can read .md/.txt files inside them and nothing else.
 const skillRoots = (process.env.ATELIER_SKILL_DIRS ?? "").split(delimiter).filter((dir) => dir && existsSync(dir));
@@ -121,6 +130,11 @@ function truncate(value: string, cap: number): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  let turnReactions = 0;
+  pi.on("agent_start", () => {
+    turnReactions = 0;
+  });
+
   pi.registerTool({
     name: "web_search",
     label: "Web search",
@@ -197,7 +211,7 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Load a skill listed under available_skills",
     parameters: Type.Object({
       name: Type.String({ description: "Skill name from available_skills" }),
-      file: Type.Optional(Type.String({ description: "File inside the skill, e.g. references/aave.md (default: SKILL.md)" })),
+      file: Type.Optional(Type.String({ description: "File inside the skill, e.g. references/culture.md (default: SKILL.md)" })),
     }),
     async execute(_toolCallId, params) {
       const dir = skillDir(params.name);
@@ -352,6 +366,61 @@ export default function (pi: ExtensionAPI) {
         })
         .join("\n");
       return text(truncate(out, 6000));
+    },
+  });
+
+  pi.registerTool({
+    name: "react",
+    label: "React",
+    description:
+      "Add a Discord emoji reaction to the current message or a recent message in this channel. Use sparingly; reserve ⏰ strictly for hall-of-fame clockboard messages.",
+    promptSnippet: "Add a Discord reaction to the current message or another message by id",
+    parameters: Type.Object({
+      emoji: Type.String({
+        description: "Unicode emoji (e.g. 😭, 💀, 👀, ⏰) or server custom emote name (e.g. :eyes_healing:)",
+      }),
+      message_id: Type.Optional(
+        Type.String({ description: "Target Discord message id from [msg:...] (omit for the current message)" }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      if (channelId === null) return text("reactions are unavailable in this session");
+      if (turnReactions >= MAX_REACTIONS_PER_TURN) {
+        return text(`already queued ${MAX_REACTIONS_PER_TURN} reactions this turn`);
+      }
+      const raw = params.emoji.trim();
+      if (!raw || raw.length > 64 || /\s/.test(raw)) {
+        return text("invalid emoji: pass a single Unicode emoji or server emote name like :eyes_healing:");
+      }
+      const rawMid = params.message_id?.trim() ?? "";
+      let targetId: bigint | null = null;
+      if (rawMid) {
+        if (!/^\d+$/.test(rawMid)) return text(`invalid message_id: ${rawMid}`);
+        targetId = BigInt(rawMid);
+      }
+      let normalized = raw;
+      const customMatch = raw.match(/^<a?:([A-Za-z0-9_]{2,32}):(\d+)>$/) || raw.match(/^:?([A-Za-z0-9_]{2,32}):?$/);
+      if (customMatch) {
+        const name = customMatch[1];
+        const rows = db
+          .prepare("SELECT name FROM guild_emojis WHERE guild_id = ?")
+          .all(guildId) as { name: string }[];
+        if (rows.length > 0) {
+          const found = rows.find((r) => r.name.toLowerCase() === name.toLowerCase());
+          if (!found) {
+            const sample = rows.slice(0, 20).map((r) => `:${r.name}:`).join(", ");
+            return text(`no server emote named :${name}:. available: ${sample}`);
+          }
+          normalized = `:${found.name}:`;
+        } else {
+          normalized = `:${name}:`;
+        }
+      }
+      db.prepare(
+        "INSERT INTO pending_reactions (guild_id, channel_id, target_message_id, emoji, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(guildId, channelId, targetId, normalized, Math.floor(Date.now() / 1000));
+      turnReactions += 1;
+      return text(`queued reaction ${normalized}${targetId !== null ? ` on msg:${targetId}` : ""}`);
     },
   });
 }
