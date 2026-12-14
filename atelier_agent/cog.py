@@ -38,11 +38,11 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_SUMMON_WORDS = 10
 MIN_SUMMON_LEN = 2
 MAX_SUMMON_LEN = 40
-CLOCK_EMOJI = "⏰"
+MAX_REPLY_CHUNKS = 2
 REACTION_COOLDOWN_SECONDS = 180
 REACTION_MAX_AGE_SECONDS = 30 * 60
-REACTION_SELF_AGE_SECONDS = 10 * 60
 REACTION_ENGAGED_CAP = 500
+_NO_REPLY_RE = re.compile(re.escape(NO_REPLY_TOKEN), re.IGNORECASE)
 _STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
     users=False, roles=False, everyone=False, replied_user=True
@@ -55,6 +55,10 @@ _guild_id: int | None = None
 _channel_locks: dict[int, asyncio.Lock] = {}
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
+
+
+def _strip_no_reply(text: str) -> str:
+    return _NO_REPLY_RE.sub("", text).strip()
 
 
 def _channel_lock(channel_id: int) -> asyncio.Lock:
@@ -360,7 +364,10 @@ async def _run_turn(
         )
         memories_block = format_memories(memories_list, profiles)
 
+        answer_error: AgentError | None = None
+
         async def _ask() -> str:
+            nonlocal answer_error
             images = await _read_images(attachments or [])
             turn = build_turn(
                 _discord_name(author),
@@ -384,6 +391,7 @@ async def _run_turn(
                     store.set_last_seen(channel.id, trigger.id)
                 return ans
             except AgentError as e:
+                answer_error = e
                 return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
 
         if reaction_event:
@@ -394,15 +402,21 @@ async def _run_turn(
         pending = store.pop_pending_reactions(channel.id)
 
     await _apply_pending_reactions(channel, trigger, pending)
-    if reaction_event and answer.strip() == NO_REPLY_TOKEN:
+    if reaction_event:
         return
-    if reaction_event and NO_REPLY_TOKEN in answer:
-        cleaned = answer.replace(NO_REPLY_TOKEN, "").strip()
-        if not cleaned:
-            return
-        answer = cleaned
+    if answer_error is not None and pending and str(answer_error) == "the agent did not answer":
+        store.set_last_seen(channel.id, trigger.id)
+        return
+    answer = _strip_no_reply(answer)
+    if not answer:
+        return
 
-    for index, chunk in enumerate(_split(_with_notice(notice, answer))):
+    chunks = _split(_with_notice(notice, answer))
+    if len(chunks) > MAX_REPLY_CHUNKS:
+        chunks = chunks[:MAX_REPLY_CHUNKS]
+        suffix = "\n[truncated]"
+        chunks[-1] = chunks[-1][: 2000 - len(suffix)].rstrip() + suffix
+    for index, chunk in enumerate(chunks):
         if index == 0:
             await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
         else:
@@ -499,7 +513,15 @@ def setup(bot: discord.Bot) -> None:
 
         if _bot.user is None:
             return
-        mentioned = _bot.user in message.mentions
+        # Nib's own managed role often shares its name, so pinging that role counts as a direct mention.
+        self_role = message.guild.self_role
+        self_role_pinged = self_role is not None and self_role.id in message.raw_role_mentions
+        mentioned = _bot.user in message.mentions or self_role_pinged
+        # @everyone/@here and other role pings are broadcasts, not requests for Nib. Unless Nib itself is
+        # mentioned (directly, via its own role, or via a reply-ping on one of its messages), ignore them,
+        # summon words included.
+        if not mentioned and (message.mention_everyone or message.raw_role_mentions):
+            return
         summon_matched = False
         if not mentioned and opt_status != "out":
             summon_matched = _matches_summon_word(
@@ -523,6 +545,8 @@ def setup(bot: discord.Bot) -> None:
             (a.content_type or "").split(";")[0].strip() in IMAGE_TYPES for a in attachments
         )
         raw_prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
+        if self_role_pinged:
+            raw_prompt = raw_prompt.replace(f"<@&{self_role.id}>", "")
         prompt = _clean_text(raw_prompt, message).strip()
         if not prompt and not has_image:
             return
@@ -572,7 +596,7 @@ def setup(bot: discord.Bot) -> None:
 
         emoji = _emoji_key(payload.emoji)
         store.add_reaction(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, emoji)
-        if is_self:
+        if is_self or stored_msg.is_bot:
             return
 
         now = time.time()
@@ -586,13 +610,8 @@ def setup(bot: discord.Bot) -> None:
         if _channel_lock(payload.channel_id).locked():
             return
 
-        count = store.reaction_count(payload.message_id, emoji, exclude_user_id=_bot.user.id)
-        should_engage = (
-            (emoji == CLOCK_EMOJI and stored_msg.is_bot)
-            or (emoji == CLOCK_EMOJI and count >= 2)
-            or (stored_msg.is_bot and age <= REACTION_SELF_AGE_SECONDS and count >= 2)
-        )
-        if not should_engage:
+        rx_list = store.reactions_for_messages([payload.message_id]).get(payload.message_id, [])
+        if any(uid == _bot.user.id and rx_emoji == emoji for rx_emoji, uid in rx_list):
             return
 
         channel = bot.get_channel(payload.channel_id)
@@ -611,7 +630,6 @@ def setup(bot: discord.Bot) -> None:
         except discord.HTTPException:
             return
 
-        rx_list = store.reactions_for_messages([payload.message_id]).get(payload.message_id, [])
         rx_profiles = store.get_profiles(
             {uid for _, uid in rx_list} | {stored_msg.author_id, reactor.id}
         )

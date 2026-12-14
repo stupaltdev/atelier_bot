@@ -21,7 +21,7 @@ No files, no shell. It can read images, sees reactions and the message being rep
 
 ## Using it
 
-- `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present.
+- `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present. Messages that ping @everyone, @here or a role are ignored (summon words too) unless they also mention the bot directly or reply-ping it. Pinging the bot's own role (the one Discord creates for it, often with the same name) counts as mentioning the bot.
 - Images: attach up to 4 (png/jpeg/gif/webp, 10 MB each) to the message, or mention the bot in a reply to a message
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
@@ -62,4 +62,4 @@ inside skill folders, nothing else on disk.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
-- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for hall-of-fame clockboard messages) and can engage (with per-channel cooldown and `[NO_REPLY]` opt-out) when people clock its messages or build clockboard momentum in chat.
+- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and suppresses sending any message when it outputs `[NO_REPLY]` on any turn (while still applying queued reactions).
