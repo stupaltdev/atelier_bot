@@ -26,6 +26,21 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
 );
 const MAX_REACTIONS_PER_TURN = 2;
+const UNICODE_SHORTCODES: Record<string, string> = {
+  sob: "😭",
+  joy: "😂",
+  skull: "💀",
+  eyes: "👀",
+  heart: "❤️",
+  broken_heart: "💔",
+  fire: "🔥",
+  alarm_clock: "⏰",
+  clock: "⏰",
+  white_check_mark: "✅",
+  saluting_face: "🫡",
+  smiling_face_with_tear: "🥹",
+  holding_back_tears: "🥹",
+};
 
 // Skill folders the bot passes in. load_skill can read .md/.txt files inside them and nothing else.
 const skillRoots = (process.env.ATELIER_SKILL_DIRS ?? "").split(delimiter).filter((dir) => dir && existsSync(dir));
@@ -402,16 +417,18 @@ export default function (pi: ExtensionAPI) {
       const customMatch = raw.match(/^<a?:([A-Za-z0-9_]{2,32}):(\d+)>$/) || raw.match(/^:?([A-Za-z0-9_]{2,32}):?$/);
       if (customMatch) {
         const name = customMatch[1];
+        const unicodeFallback = UNICODE_SHORTCODES[name.toLowerCase()];
         const rows = db
           .prepare("SELECT name FROM guild_emojis WHERE guild_id = ?")
           .all(guildId) as { name: string }[];
-        if (rows.length > 0) {
-          const found = rows.find((r) => r.name.toLowerCase() === name.toLowerCase());
-          if (!found) {
-            const sample = rows.slice(0, 20).map((r) => `:${r.name}:`).join(", ");
-            return text(`no server emote named :${name}:. available: ${sample}`);
-          }
+        const found = rows.find((r) => r.name.toLowerCase() === name.toLowerCase());
+        if (found) {
           normalized = `:${found.name}:`;
+        } else if (unicodeFallback) {
+          normalized = unicodeFallback;
+        } else if (rows.length > 0) {
+          const sample = rows.slice(0, 20).map((r) => `:${r.name}:`).join(", ");
+          return text(`no server emote named :${name}: (for standard emojis pass the Unicode glyph like 😭, 💀, ⏰, ✅). available: ${sample}`);
         } else {
           normalized = `:${name}:`;
         }
