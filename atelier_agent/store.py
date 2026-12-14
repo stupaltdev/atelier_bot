@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS pending_reactions (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_reactions_channel ON pending_reactions(channel_id, id);
+CREATE TABLE IF NOT EXISTS pending_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  filename TEXT NOT NULL,
+  data BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_files_channel ON pending_files(channel_id, id);
 CREATE TABLE IF NOT EXISTS guild_emojis (
   guild_id INTEGER NOT NULL,
   emoji_id INTEGER NOT NULL,
@@ -148,6 +157,12 @@ class PendingReaction:
     channel_id: int
     target_message_id: int | None
     emoji: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PendingFile:
+    filename: str
+    data: bytes
 
 
 class Store:
@@ -468,6 +483,18 @@ class Store:
     def clear_pending_reactions(self, channel_id: int) -> None:
         with self._lock, self._db:
             self._db.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+
+    def pop_pending_files(self, channel_id: int) -> list[PendingFile]:
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "DELETE FROM pending_files WHERE channel_id=? RETURNING id, filename, data",
+                (channel_id,),
+            ).fetchall()
+        return [PendingFile(filename, data) for _, filename, data in sorted(rows)]
+
+    def clear_pending_files(self, channel_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
 
     def sync_guild_emojis(self, guild_id: int, emojis: Iterable[tuple[int, str, bool]]) -> None:
         items = [(guild_id, eid, name, int(animated)) for eid, name, animated in emojis]

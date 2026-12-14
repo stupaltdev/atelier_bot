@@ -25,7 +25,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file"
 PI_FLAGS = [
     "--mode",
     "rpc",
@@ -145,12 +145,15 @@ def _finalize_dream_db(
     tokens_before: int,
     saved: int,
     forgotten: int,
-    summary: str,
+    summary: str | None,
 ) -> None:
     try:
         conn = sqlite3.connect(db_path, timeout=5.0)
         try:
             with conn:
+                conn.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
+                if summary is None:
+                    return
                 conn.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
                 conn.execute(
                     "INSERT INTO dream_log(guild_id, channel_id, tokens_before, saved_count, forgotten_count, summary, created_at)"
@@ -457,7 +460,11 @@ class AgentRuntime:
         guild_id = _resolve_guild_id(child.config)
         before_ids = _memory_ids(child.config.db_path, guild_id)
 
-        summary = await self._prompt(child, DREAM_PROMPT)
+        try:
+            summary = await self._prompt(child, DREAM_PROMPT)
+        except (AgentError, asyncio.CancelledError):
+            _finalize_dream_db(child.config.db_path, guild_id, channel_id, tokens_before, 0, 0, None)
+            raise
         after_ids = _memory_ids(child.config.db_path, guild_id)
         saved = len(after_ids - before_ids)
         forgotten = len(before_ids - after_ids)

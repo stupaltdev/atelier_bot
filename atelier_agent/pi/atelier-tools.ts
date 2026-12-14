@@ -3,11 +3,13 @@ import { Type } from "typebox";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
 import {
   listWebsites,
   publishWebsites,
   readWebsiteFile,
+  readWebsiteFileBytes,
   updateSiteFile,
   validateSiteName,
   writeSiteFiles,
@@ -30,6 +32,9 @@ db.exec(
 );
 db.exec(
   "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL)",
+);
+db.exec(
+  "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)",
 );
 db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
@@ -176,8 +181,12 @@ function truncate(value: string, cap: number): string {
 
 export default function (pi: ExtensionAPI) {
   let turnReactions = 0;
+  let turnFiles = 0;
+  let turnFileBytes = 0;
   pi.on("agent_start", () => {
     turnReactions = 0;
+    turnFiles = 0;
+    turnFileBytes = 0;
   });
 
   pi.registerTool({
@@ -522,6 +531,35 @@ export default function (pi: ExtensionAPI) {
       } catch (error) {
         websiteToolError(error);
       }
+    },
+  });
+
+  pi.registerTool({
+    name: "send_file",
+    label: "Send file",
+    description: "Attach a downloadable file to your reply in this Discord channel from inline content or a saved website file. Up to 10 files and 8 MiB total per reply.",
+    promptSnippet: "Attach a downloadable file to your Discord reply",
+    parameters: Type.Object({
+      filename: Type.String({ description: "Attachment filename, without directories" }),
+      content: Type.Optional(Type.String({ description: "Complete file content; omit when using a saved website file" })),
+      encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")])),
+      site: Type.Optional(Type.String({ description: "Saved website name; use with path instead of content" })),
+      path: Type.Optional(Type.String({ description: "Relative file path inside the saved website" })),
+    }),
+    async execute(_toolCallId, params) {
+      if (channelId === null) return text("file attachments are unavailable in this session");
+      checkFileLimits(turnFiles, turnFileBytes, 0);
+      const { filename, source } = validateFileInput(params);
+      const data = source.content !== undefined
+        ? decodeFileContent(source.content, source.encoding)
+        : await readWebsiteFileBytes(requireWorkspace(), source.site, source.path, MAX_DISCORD_FILE_BYTES);
+      checkFileLimits(turnFiles, turnFileBytes, data.byteLength);
+      db.prepare(
+        "INSERT INTO pending_files (guild_id, channel_id, filename, data, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(guildId, channelId, filename, data, Math.floor(Date.now() / 1000));
+      turnFiles += 1;
+      turnFileBytes += data.byteLength;
+      return text(`queued file ${filename}`);
     },
   });
 

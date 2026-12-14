@@ -23,7 +23,7 @@ from .prompt import (
     speaker_label,
 )
 from .runtime import AgentError, AgentRuntime, RuntimeConfig
-from .store import PendingReaction, Store, StoredMessage
+from .store import PendingFile, PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
 OPT_IN_NOTICE = (
@@ -338,6 +338,7 @@ async def _run_turn(
 
     bot_id = _bot.user.id if _bot and _bot.user else None
     pending: list[PendingReaction] = []
+    pending_files: list[PendingFile] = []
 
     async with _channel_lock(channel.id):
         seen = store.last_seen(channel.id)
@@ -371,7 +372,7 @@ async def _run_turn(
         answer_error: AgentError | None = None
 
         async def _ask() -> str:
-            nonlocal answer_error
+            nonlocal answer_error, pending_files
             images = await _read_images(attachments or [])
             turn = build_turn(
                 _discord_name(author),
@@ -389,6 +390,7 @@ async def _run_turn(
                 reaction_event=reaction_event,
             )
             store.clear_pending_reactions(channel.id)
+            store.clear_pending_files(channel.id)
             try:
                 ans = await runtime.ask(channel.id, config, turn, images)
                 if not reaction_event:
@@ -397,6 +399,11 @@ async def _run_turn(
             except AgentError as e:
                 answer_error = e
                 return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
+            finally:
+                if reaction_event:
+                    store.clear_pending_files(channel.id)
+                else:
+                    pending_files = store.pop_pending_files(channel.id)
 
         if reaction_event:
             answer = await _ask()
@@ -408,21 +415,25 @@ async def _run_turn(
     await _apply_pending_reactions(channel, trigger, pending)
     if reaction_event:
         return
-    if answer_error is not None and pending and str(answer_error) == "the agent did not answer":
+    if answer_error is not None and (pending or pending_files) and str(answer_error) == "the agent did not answer":
         store.set_last_seen(channel.id, trigger.id)
-        return
+        answer = ""
     answer = _strip_no_reply(answer)
-    if not answer:
+    if not answer and not pending_files:
         return
 
-    chunks = _split(_with_notice(notice, answer))
+    chunks = _split(_with_notice(notice, answer)) if answer else [None]
     if len(chunks) > MAX_REPLY_CHUNKS:
         chunks = chunks[:MAX_REPLY_CHUNKS]
         suffix = "\n[truncated]"
         chunks[-1] = chunks[-1][: 2000 - len(suffix)].rstrip() + suffix
     for index, chunk in enumerate(chunks):
         if index == 0:
-            await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
+            if pending_files:
+                files = [discord.File(io.BytesIO(file.data), filename=file.filename) for file in pending_files]
+                await trigger.reply(chunk, files=files, allowed_mentions=NO_MENTIONS)
+            else:
+                await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
         else:
             await channel.send(chunk, allowed_mentions=NO_MENTIONS)
 

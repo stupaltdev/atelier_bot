@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { blake3 } from "@noble/hashes/blake3.js";
 
@@ -150,13 +150,34 @@ export async function listWebsites(workspaceRoot: string): Promise<{ name: strin
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function readWebsiteFile(workspaceRoot: string, rawName: string, rawPath: string): Promise<string> {
+async function resolveWebsiteFile(workspaceRoot: string, rawName: string, rawPath: string): Promise<string> {
   const name = validateSiteName(rawName);
   const rel = validateRelativePath(rawPath);
-  const dir = resolve(workspaceRoot, name);
-  const target = resolve(dir, rel);
-  if (!target.startsWith(dir + sep) || !existsSync(target)) throw new Error(`no file ${rel} in ${name}`);
-  return readFile(target, "utf8");
+  const root = await realpath(workspaceRoot).catch(() => undefined);
+  if (!root) throw new Error(`no file ${rel} in ${name}`);
+  const dir = join(root, name);
+  const target = await realpath(join(dir, rel)).catch(() => undefined);
+  if (!target?.startsWith(dir + sep)) throw new Error(`no file ${rel} in ${name}`);
+  return target;
+}
+
+export async function readWebsiteFile(workspaceRoot: string, rawName: string, rawPath: string): Promise<string> {
+  return readFile(await resolveWebsiteFile(workspaceRoot, rawName, rawPath), "utf8");
+}
+
+export async function readWebsiteFileBytes(
+  workspaceRoot: string, rawName: string, rawPath: string, maxBytes: number,
+): Promise<Buffer> {
+  const target = await resolveWebsiteFile(workspaceRoot, rawName, rawPath);
+  const file = await open(target);
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile()) throw new Error("website path is not a file");
+    if (stats.size > maxBytes) throw new Error(`website file exceeds the ${maxBytes} byte limit`);
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
 }
 
 async function collectFiles(dir: string, base = dir): Promise<{ abs: string; rel: string }[]> {
@@ -358,4 +379,3 @@ export async function publishWebsites(
     customDomainStatus: domainStatus,
   };
 }
-
