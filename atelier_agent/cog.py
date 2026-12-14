@@ -38,6 +38,7 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_SUMMON_WORDS = 10
 MIN_SUMMON_LEN = 2
 MAX_SUMMON_LEN = 40
+MAX_REPLY_CHUNKS = 2
 REACTION_COOLDOWN_SECONDS = 180
 REACTION_MAX_AGE_SECONDS = 30 * 60
 REACTION_ENGAGED_CAP = 500
@@ -410,7 +411,12 @@ async def _run_turn(
     if not answer:
         return
 
-    for index, chunk in enumerate(_split(_with_notice(notice, answer))):
+    chunks = _split(_with_notice(notice, answer))
+    if len(chunks) > MAX_REPLY_CHUNKS:
+        chunks = chunks[:MAX_REPLY_CHUNKS]
+        suffix = "\n[truncated]"
+        chunks[-1] = chunks[-1][: 2000 - len(suffix)].rstrip() + suffix
+    for index, chunk in enumerate(chunks):
         if index == 0:
             await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
         else:

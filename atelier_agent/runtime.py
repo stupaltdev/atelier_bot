@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -14,7 +15,13 @@ from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
 IDLE_SECONDS = 15 * 60
-TURN_TIMEOUT = 300
+TURN_TIMEOUT = 120
+MAX_ASSISTANT_CHARS = 3500
+MAX_THINKING_CHARS = 12_000
+_REPETITION_MIN_UNIT = 12
+_REPETITION_MAX_UNIT = 400
+_REPETITION_REPEATS = 4
+_SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
@@ -84,6 +91,21 @@ def _scrub(config: RuntimeConfig, text: str) -> str:
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def _has_repetition_loop(text: str) -> bool:
+    """Detect degenerate model loops (same 12..400-char substantive block repeated 4+ times at the tail)."""
+    n = len(text)
+    if n < _REPETITION_MIN_UNIT * _REPETITION_REPEATS:
+        return False
+    tail = text[-(_REPETITION_MAX_UNIT * _REPETITION_REPEATS) :]
+    tlen = len(tail)
+    max_unit = min(_REPETITION_MAX_UNIT, tlen // _REPETITION_REPEATS)
+    for unit_len in range(_REPETITION_MIN_UNIT, max_unit + 1):
+        unit = tail[tlen - unit_len :]
+        if tail.endswith(unit * _REPETITION_REPEATS) and len(_SUBSTANTIVE_RE.findall(unit)) >= 4:
+            return True
+    return False
 
 
 def _default_pi_bin() -> str:
@@ -157,20 +179,21 @@ class AgentRuntime:
         self, channel_id: int, config: RuntimeConfig, message: str, images: list[dict] | None = None
     ) -> str:
         """images: core ImageContent dicts, {"type": "image", "data": <base64>, "mimeType": ...}; core resizes them."""
-        async with self._lock(channel_id):
-            self._configs[channel_id] = config
-            child = await self._ensure_child(channel_id, config)
-            try:
-                async with asyncio.timeout(TURN_TIMEOUT):
-                    text = await self._prompt(child, message, images)
-            except TimeoutError:
-                await self._stop_child(channel_id)
-                raise AgentError("the agent took too long to answer") from None
-            except AgentError:
-                if child.broken or child.proc.returncode is not None:
-                    await self._stop_child(channel_id)
-                raise
-            child.last_used = time.monotonic()
+        try:
+            async with asyncio.timeout(TURN_TIMEOUT):
+                async with self._lock(channel_id):
+                    self._configs[channel_id] = config
+                    child = await self._ensure_child(channel_id, config)
+                    try:
+                        text = await self._prompt(child, message, images)
+                    except AgentError:
+                        if child.broken or child.proc.returncode is not None:
+                            await self._stop_child(channel_id)
+                        raise
+                    child.last_used = time.monotonic()
+        except TimeoutError:
+            await self._stop_child(channel_id)
+            raise AgentError("the agent took too long to answer") from None
         self._schedule_maintenance(channel_id, child)
         return text
 
@@ -336,7 +359,14 @@ class AgentRuntime:
             if text:
                 tail.append(text)
 
-    async def _prompt(self, child: _Child, message: str, images: list[dict] | None = None) -> str:
+    async def _prompt(
+        self,
+        child: _Child,
+        message: str,
+        images: list[dict] | None = None,
+        *,
+        guard_output: bool = True,
+    ) -> str:
         request_id = self._next_id(child)
         payload = {"id": request_id, "type": "prompt", "message": message}
         if images:
@@ -344,6 +374,10 @@ class AgentRuntime:
         await self._send(child, payload)
         delivery = ""
         error = ""
+        text_buf = ""
+        thinking_buf = ""
+        last_text_check = 0
+        last_thinking_check = 0
         while True:
             event = await self._read(child)
             kind = event.get("type")
@@ -351,12 +385,39 @@ class AgentRuntime:
                 if not event.get("success"):
                     raise AgentError(self._safe(child, event.get("error") or "the agent rejected the prompt"))
                 continue
+            if kind == "message_update" and guard_output:
+                sub = event.get("assistantMessageEvent") or {}
+                sub_type = sub.get("type")
+                delta = sub.get("delta")
+                if isinstance(delta, str) and delta:
+                    if sub_type == "text_delta":
+                        text_buf += delta
+                        if len(text_buf) > MAX_ASSISTANT_CHARS or (
+                            len(text_buf) - last_text_check >= 32 and _has_repetition_loop(text_buf)
+                        ):
+                            child.broken = True
+                            raise AgentError("the model got stuck in a repetition loop")
+                        if len(text_buf) - last_text_check >= 32:
+                            last_text_check = len(text_buf)
+                    elif sub_type == "thinking_delta":
+                        thinking_buf += delta
+                        if len(thinking_buf) > MAX_THINKING_CHARS or (
+                            len(thinking_buf) - last_thinking_check >= 64 and _has_repetition_loop(thinking_buf)
+                        ):
+                            child.broken = True
+                            raise AgentError("the model got stuck in a reasoning loop")
+                        if len(thinking_buf) - last_thinking_check >= 64:
+                            last_thinking_check = len(thinking_buf)
             if kind == "message_end":
-                message = event.get("message") or {}
-                if message.get("role") == "assistant":
+                msg = event.get("message") or {}
+                if msg.get("role") == "assistant":
                     # Only the final assistant message counts: an error after a tool call fails the turn.
-                    failed = message.get("stopReason") == "error"
-                    error = str(message.get("errorMessage") or "the model call failed") if failed else ""
+                    failed = msg.get("stopReason") == "error"
+                    error = str(msg.get("errorMessage") or "the model call failed") if failed else ""
+                    text_buf = ""
+                    thinking_buf = ""
+                    last_text_check = 0
+                    last_thinking_check = 0
             if kind == "delivery":
                 text = (event.get("delivery") or {}).get("text")
                 if text:
@@ -369,6 +430,9 @@ class AgentRuntime:
         text = ((response.get("data") or {}).get("text") or delivery or "").strip()
         if not text:
             raise AgentError("the agent did not answer")
+        if guard_output and (len(text) > MAX_ASSISTANT_CHARS or _has_repetition_loop(text)):
+            child.broken = True
+            raise AgentError("the model got stuck in a repetition loop")
         return text
 
     async def _dream_and_compact(
