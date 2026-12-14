@@ -1,6 +1,6 @@
-# Atelier Agent
+# Nib (formerly Atelier Bot)
 
-Atelier is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
+Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
 `web_search`, `web_fetch`, `load_skill`, `react`, and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
