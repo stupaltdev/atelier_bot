@@ -144,6 +144,10 @@ def _config() -> RuntimeConfig:
         system_prompt=SYSTEM_PROMPT + ("\n" + index + "\n" if index else ""),
         skill_dirs=dirs,
         guild_id=_guild_id or 0,
+        cloudflare_account_id=_setting("cloudflare_account_id", "CLOUDFLARE_ACCOUNT_ID"),
+        cloudflare_api_token=_setting("cloudflare_api_token", "CLOUDFLARE_API_TOKEN"),
+        pages_project=_setting("pages_project", "ATELIER_PAGES_PROJECT") or "atelier-nib-sites",
+        pages_domain=_setting("pages_domain", "ATELIER_PAGES_DOMAIN"),
     )
 
 
@@ -460,6 +464,31 @@ class _KeyModal(discord.ui.Modal):
     async def callback(self, interaction: discord.Interaction):
         store.set_setting(self.key, self.value.value.strip())
         await interaction.response.send_message(f"{self.key} saved.", ephemeral=True)
+        await runtime.shutdown_all()
+
+
+class _PagesModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Configure Cloudflare Pages")
+        self.account_id = discord.ui.InputText(label="Cloudflare account id", required=True)
+        self.api_token = discord.ui.InputText(
+            label="API token (Pages Write)", style=discord.InputTextStyle.long, required=True
+        )
+        self.project = discord.ui.InputText(
+            label="Pages project name", required=True, placeholder="atelier-nib-sites"
+        )
+        self.domain = discord.ui.InputText(
+            label="Custom subdomain (optional)", required=False, placeholder="sites.example.com"
+        )
+        for item in (self.account_id, self.api_token, self.project, self.domain):
+            self.add_item(item)
+
+    async def callback(self, interaction: discord.Interaction):
+        store.set_setting("cloudflare_account_id", self.account_id.value.strip())
+        store.set_setting("cloudflare_api_token", self.api_token.value.strip())
+        store.set_setting("pages_project", self.project.value.strip() or "atelier-nib-sites")
+        store.set_setting("pages_domain", self.domain.value.strip().removeprefix("https://").removeprefix("http://").strip("/"))
+        await interaction.response.send_message("cloudflare pages configuration saved.", ephemeral=True)
         await runtime.shutdown_all()
 
 
@@ -937,6 +966,13 @@ def setup(bot: discord.Bot) -> None:
             return
         await ctx.send_modal(_KeyModal("Set Exa API key", "exa_api_key", "exa api key"))
 
+
+    @admin_group.command(name="pages", description="Configure Cloudflare Pages publishing")
+    async def admin_pages(ctx: discord.ApplicationContext):
+        if not await admin_only(ctx):
+            return
+        await ctx.send_modal(_PagesModal())
+
     @admin_group.command(name="skills", description="List the skills the agent can load")
     async def admin_skills(ctx: discord.ApplicationContext):
         if not await admin_only(ctx):
@@ -961,6 +997,8 @@ def setup(bot: discord.Bot) -> None:
                     f"model: {config.model or 'not set'}",
                     f"api key: {'...' + api_key[-4:] if api_key else 'not set'}",
                     f"exa key: {'set' if config.exa_api_key else 'not set (keyless search, rate limited)'}",
+                    f"pages: {config.pages_project} ({'cloudflare configured' if config.cloudflare_account_id and config.cloudflare_api_token else 'cloudflare not configured'})",
+                    f"pages domain: {config.pages_domain or 'not set'}",
                     f"admins: {admin_count}",
                     f"users in: {stats['users_in']}, users out: {stats['users_out']}",
                     f"messages: {stats['messages']}, memories: {stats['memories']}",

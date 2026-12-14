@@ -1,1 +1,12 @@
-{"private": true, "name": "atelier-pi-runtime", "dependencies": {"@punch-bot/cli": "1.5.3"}}
+{
+  "private": true,
+  "name": "atelier-pi-runtime",
+  "dependencies": {
+    "@noble/hashes": "^1.8.0",
+    "@punch-bot/cli": "1.5.3"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test site-publisher.test.ts"
+  }
+}

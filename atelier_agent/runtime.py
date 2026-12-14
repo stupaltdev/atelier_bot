@@ -25,7 +25,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website"
 PI_FLAGS = [
     "--mode",
     "rpc",
@@ -41,7 +41,7 @@ PI_FLAGS = [
     "-t",
     ATELIER_TOOLS,
 ]
-STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY"}
+STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
 # Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
 FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
 # Methods whose RPC answer is awaited by the child; everything else is fire and forget.
@@ -59,6 +59,10 @@ class RuntimeConfig:
     system_prompt: str
     skill_dirs: tuple[str, ...] = ()
     guild_id: int = 0
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    pages_project: str = ""
+    pages_domain: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,7 @@ class _Child:
 
 
 def _scrub(config: RuntimeConfig, text: str) -> str:
-    for secret in (config.api_key, config.exa_api_key):
+    for secret in (config.api_key, config.exa_api_key, config.cloudflare_api_token):
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
@@ -311,6 +315,15 @@ class AgentRuntime:
         env["ATELIER_DB"] = config.db_path
         env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SKILL_DIRS"] = os.pathsep.join(config.skill_dirs)
+        env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
+        if config.cloudflare_account_id:
+            env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
+        if config.cloudflare_api_token:
+            env["CLOUDFLARE_API_TOKEN"] = config.cloudflare_api_token
+        if config.pages_project:
+            env["ATELIER_PAGES_PROJECT"] = config.pages_project
+        if config.pages_domain:
+            env["ATELIER_PAGES_DOMAIN"] = config.pages_domain
         guild_id = _resolve_guild_id(config)
         if guild_id:
             env["ATELIER_GUILD_ID"] = str(guild_id)

@@ -44,6 +44,21 @@ No files, no shell. It can read images, sees reactions and the message being rep
 Changing provider, model or keys stops every child process (including one mid-turn) so the next turn uses the new config.
 Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/agent/auth.json` (mode 0600).
 
+
+## Website publishing
+
+Nib can build static websites in channel with `create_website`, edit them with `update_website_file`, and publish them with `publish_website` when explicitly asked for a live link. Workspaces live in `<data_dir>/websites/<site-name>`; every publish bundles all saved sites into one Cloudflare Pages project so existing sites stay live at `/<site-name>/`.
+
+Configure publishing with `/agentadmin pages` (or the `.env` fallback keys in `.env.example`):
+
+- `CLOUDFLARE_ACCOUNT_ID` and a `CLOUDFLARE_API_TOKEN` with **Pages Write**
+- `ATELIER_PAGES_PROJECT` (default `atelier-nib-sites`), created automatically if missing
+- optional `ATELIER_PAGES_DOMAIN`, one custom subdomain such as `sites.example.com`
+
+The token stays server-side in the bot settings/environment and is redacted from child-process stderr. To use a domain whose DNS lives in another Cloudflare account, create a `CNAME` for the subdomain there pointing at `<project>.pages.dev`; the Pages account validates and serves it once `/agentadmin pages` saves the same hostname. A URL looks like `https://sites.example.com/my-site/`.
+
+Run the publisher tests with `cd atelier_agent/pi && npm test`.
+
 ## Skills
 
 Skills are folders with a `SKILL.md` (frontmatter `name:` matching the folder, and a one-line `description:`),
