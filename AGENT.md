@@ -63,20 +63,21 @@ so a follow-up ("add X to that") can pass `continue_job` and start from the earl
 - Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search` and
   `web_fetch`. They cannot run, install, or test anything, and every path stays inside the job's workspace,
   `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
-- At most 2 jobs run at once, one per turn, each up to 20 minutes.
+- At most 5 jobs run at once, one per turn, each up to 20 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
 - A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
 
 Website builds work the same way. For a new site or a full rework, Nib calls `start_website_task` with the site name
 and a brief. The worker starts from a copy of the saved site, if one exists. When the job succeeds, its workspace
-replaces `<data_dir>/websites/<name>`, so a failed or cancelled job leaves the saved site unchanged. The reply has no
-attachments. Publishing stays separate: Nib publishes only when someone asks for a live link. While a website job
-runs, `create_website` and `update_website_file` refuse to touch that site. Small edits still use
-`update_website_file` directly.
+replaces `<data_dir>/websites/<name>`, so a failed or cancelled job leaves the saved site unchanged, and if Cloudflare
+Pages is configured the bot publishes it automatically right away and includes the live link in the reply (no
+confirmation needed). The reply has no attachments. While a website job runs, `create_website` and
+`update_website_file` refuse to touch that site. Small edits still use `update_website_file` directly (which also
+publishes automatically by default).
 
 ## Website publishing
 
-Nib can build static websites in channel with `create_website`, edit them with `update_website_file`, and publish them with `publish_website` when explicitly asked for a live link. Workspaces live in `<data_dir>/websites/<site-name>`; every publish bundles all saved sites into one Cloudflare Pages project so existing sites stay live at `/<site-name>/`.
+Nib can build static websites in channel with `create_website`, edit them with `update_website_file`, or build/rework them in the background with `start_website_task`. All three automatically publish to Cloudflare Pages right away when configured (no confirmation prompt); `publish_website` stays available to republish an existing saved site on demand. Workspaces live in `<data_dir>/websites/<site-name>`; every publish bundles all saved sites into one Cloudflare Pages project so existing sites stay live at `/<site-name>/`.
 
 Configure publishing with `/agentadmin pages` (or the `.env` fallback keys in `.env.example`):
 

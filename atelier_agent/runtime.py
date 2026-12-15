@@ -14,8 +14,18 @@ from pathlib import Path
 from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT, WORKER_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
+HARD_COMPACT_AT_TOKENS = 115_000
 IDLE_SECONDS = 15 * 60
+OVERFLOW_IDLE_SECONDS = 3 * 60
+MAX_PRIMARY_CHILDREN = 6
+MAX_OVERFLOW_IDLE = 4
+MAX_GLOBAL_OVERFLOW = 8
+DEFAULT_PREWARM_WORKERS = 2
+MAINTENANCE_IDLE_SECONDS = 45.0
+MAINTENANCE_URGENT_SECONDS = 2.0
+STATS_FALLBACK_TURNS = 8
 TURN_TIMEOUT = 120
+REACTION_TIMEOUT = 30
 JOB_TIMEOUT = 20 * 60
 MAX_JOB_SUMMARY_CHARS = 6000
 # Workers draft whole files while thinking, so a single message can think far longer than a chat turn.
@@ -97,7 +107,7 @@ class ThinkingBudgetExceeded(AgentError):
     """The model thought past its reasoning budget instead of answering."""
 
 
-@dataclass
+@dataclass(eq=False)
 class _Child:
     proc: asyncio.subprocess.Process
     config: RuntimeConfig
@@ -106,13 +116,74 @@ class _Child:
     stderr_tail: deque
     stderr_task: asyncio.Task
     broken: bool = False
+    last_context_tokens: int = 0
+    turns_since_stats: int = 0
 
 
-def _scrub(config: RuntimeConfig, text: str) -> str:
+def scrub_secrets(config: RuntimeConfig, text: str) -> str:
     for secret in (config.api_key, config.exa_api_key, config.cloudflare_api_token):
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+_scrub = scrub_secrets
+
+
+def _wrap_turn(channel_id: int, turn_slot: str, message: str) -> str:
+    return f"[[atelier_ctx:{channel_id}:{turn_slot}]]\n{message}"
+
+
+def _extract_assistant_text(msg: dict) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _extract_context_tokens(msg: dict) -> int:
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    inp = usage.get("input")
+    cache_read = usage.get("cacheRead")
+    cache_write = usage.get("cacheWrite")
+    total = 0
+    for val in (inp, cache_read, cache_write):
+        if isinstance(val, (int, float)) and val > 0:
+            total += int(val)
+    if total > 0:
+        return total
+    raw_total = usage.get("totalTokens")
+    return int(raw_total) if isinstance(raw_total, (int, float)) and raw_total > 0 else 0
+
+
+def _prewarm_target() -> int:
+    raw = os.environ.get("ATELIER_PREWARM_WORKERS", "").strip()
+    if raw.isdigit():
+        return min(int(raw), MAX_OVERFLOW_IDLE)
+    return DEFAULT_PREWARM_WORKERS
+
+
+def _max_primary_children() -> int:
+    raw = os.environ.get("ATELIER_MAX_PRIMARY_CHILDREN", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return MAX_PRIMARY_CHILDREN
+
+
+def _max_global_overflow() -> int:
+    raw = os.environ.get("ATELIER_MAX_OVERFLOW_WORKERS", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return MAX_GLOBAL_OVERFLOW
 
 
 def _append_pi_log(label: str, line: str) -> None:
@@ -137,9 +208,14 @@ def _has_repetition_loop(text: str) -> bool:
         return False
     tail = text[-(_REPETITION_MAX_UNIT * _REPETITION_REPEATS) :]
     tlen = len(tail)
+    last = tail[-1]
     max_unit = min(_REPETITION_MAX_UNIT, tlen // _REPETITION_REPEATS)
     for unit_len in range(_REPETITION_MIN_UNIT, max_unit + 1):
+        if tail[tlen - 1 - unit_len] != last:
+            continue
         unit = tail[tlen - unit_len :]
+        if tail[tlen - 2 * unit_len : tlen - unit_len] != unit:
+            continue
         if tail.endswith(unit * _REPETITION_REPEATS) and len(_SUBSTANTIVE_RE.findall(unit)) >= 4:
             return True
     return False
@@ -184,11 +260,14 @@ def _finalize_dream_db(
         conn = sqlite3.connect(db_path, timeout=5.0)
         try:
             with conn:
-                conn.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
-                conn.execute("DELETE FROM coding_jobs WHERE channel_id=? AND status='pending'", (channel_id,))
+                conn.execute("DELETE FROM pending_files WHERE channel_id=? AND turn_slot=''", (channel_id,))
+                conn.execute(
+                    "DELETE FROM coding_jobs WHERE channel_id=? AND turn_slot='' AND status='pending'",
+                    (channel_id,),
+                )
                 if summary is None:
                     return
-                conn.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+                conn.execute("DELETE FROM pending_reactions WHERE channel_id=? AND turn_slot=''", (channel_id,))
                 conn.execute(
                     "INSERT INTO dream_log(guild_id, channel_id, tokens_before, saved_count, forgotten_count, summary, created_at)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -208,8 +287,15 @@ class AgentRuntime:
         self._configs: dict[int, RuntimeConfig] = {}
         self._reaper_tasks: set[asyncio.Task] = set()
         self._maintenance_tasks: dict[int, asyncio.Task] = {}
+        self._maintenance_sleeping: set[int] = set()
         self._jobs: dict[int, _Child] = {}
         self._cancelled_jobs: set[int] = set()
+        self._overflow_idle: deque[_Child] = deque()
+        self._overflow_active: set[_Child] = set()
+        self._overflow_seq = 0
+        self._overflow_sem: asyncio.Semaphore | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._auth_written: tuple[str, str, str] | None = None
 
     @property
     def tools_path(self) -> str:
@@ -299,17 +385,36 @@ class AgentRuntime:
     def _lock(self, channel_id: int) -> asyncio.Lock:
         return self._locks.setdefault(channel_id, asyncio.Lock())
 
+    def is_primary_busy(self, channel_id: int) -> bool:
+        lock = self._locks.get(channel_id)
+        return lock is not None and lock.locked()
+
+    def _track_bg(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     async def ask(
-        self, channel_id: int, config: RuntimeConfig, message: str, images: list[dict] | None = None
+        self,
+        channel_id: int,
+        config: RuntimeConfig,
+        message: str,
+        images: list[dict] | None = None,
+        *,
+        turn_slot: str = "",
     ) -> str:
         """images: core ImageContent dicts, {"type": "image", "data": <base64>, "mimeType": ...}; core resizes them."""
+        wrapped = _wrap_turn(channel_id, turn_slot, message)
+        if channel_id in self._maintenance_sleeping:
+            self._cancel_maintenance(channel_id)
         try:
             async with asyncio.timeout(TURN_TIMEOUT):
                 async with self._lock(channel_id):
                     self._configs[channel_id] = config
                     child = await self._ensure_child(channel_id, config)
                     try:
-                        text = await self._prompt(child, message, images)
+                        text = await self._prompt(child, wrapped, images)
                     except AgentError:
                         if child.broken or child.proc.returncode is not None:
                             await self._stop_child(channel_id)
@@ -318,8 +423,130 @@ class AgentRuntime:
         except TimeoutError:
             await self._stop_child(channel_id)
             raise AgentError("the agent took too long to answer") from None
-        self._schedule_maintenance(channel_id, child)
+        if child.last_context_tokens >= HARD_COMPACT_AT_TOKENS:
+            self._schedule_maintenance(channel_id, child, delay=MAINTENANCE_URGENT_SECONDS)
+        elif child.last_context_tokens >= COMPACT_AT_TOKENS or (
+            child.last_context_tokens == 0 and child.turns_since_stats >= STATS_FALLBACK_TURNS
+        ):
+            self._schedule_maintenance(channel_id, child, delay=MAINTENANCE_IDLE_SECONDS)
         return text
+
+    def _get_overflow_sem(self) -> asyncio.Semaphore:
+        if self._overflow_sem is None:
+            self._overflow_sem = asyncio.Semaphore(_max_global_overflow())
+        return self._overflow_sem
+
+    async def ask_overflow(
+        self,
+        channel_id: int,
+        config: RuntimeConfig,
+        message: str,
+        images: list[dict] | None = None,
+        *,
+        turn_slot: str = "",
+        timeout: float | None = None,
+    ) -> str:
+        """Run a concurrent turn on a pooled stateless (--no-session) pi worker so bursts don't queue."""
+        wrapped = _wrap_turn(channel_id, turn_slot, message)
+        effective_timeout = TURN_TIMEOUT if timeout is None else timeout
+        async with self._get_overflow_sem():
+            child = await self._acquire_overflow(config)
+            self._overflow_active.add(child)
+            keep_warm = False
+            try:
+                async with asyncio.timeout(effective_timeout):
+                    text = await self._prompt(child, wrapped, images)
+                child.last_used = time.monotonic()
+                keep_warm = not child.broken and child.proc.returncode is None
+                return text
+            except TimeoutError:
+                child.broken = True
+                raise AgentError("the agent took too long to answer") from None
+            except AgentError:
+                keep_warm = not child.broken and child.proc.returncode is None
+                raise
+            finally:
+                self._overflow_active.discard(child)
+                if keep_warm:
+                    self._track_bg(self._recycle_overflow(child))
+                else:
+                    self._track_bg(self._terminate(child))
+
+    async def _acquire_overflow(self, config: RuntimeConfig) -> _Child:
+        while self._overflow_idle:
+            child = self._overflow_idle.popleft()
+            if child.config == config and not child.broken and child.proc.returncode is None:
+                return child
+            self._track_bg(self._terminate(child))
+        return await self._spawn_overflow(config)
+
+    async def _recycle_overflow(self, child: _Child) -> None:
+        if child.broken or child.proc.returncode is not None or len(self._overflow_idle) >= MAX_OVERFLOW_IDLE:
+            await self._terminate(child)
+            return
+        try:
+            async with asyncio.timeout(10):
+                await self._request(child, {"type": "new_session"})
+            if child.broken or child.proc.returncode is not None or len(self._overflow_idle) >= MAX_OVERFLOW_IDLE:
+                await self._terminate(child)
+                return
+            child.last_used = time.monotonic()
+            child.last_context_tokens = 0
+            child.turns_since_stats = 0
+            self._overflow_idle.append(child)
+        except (TimeoutError, AgentError, asyncio.CancelledError):
+            await self._terminate(child)
+
+    def prewarm(self, config: RuntimeConfig, channel_id: int | None = None) -> None:
+        """Warm overflow workers (and optionally the most active channel's primary) in the background."""
+        target = _prewarm_target()
+        if target <= 0 and channel_id is None:
+            return
+        self._track_bg(self._run_prewarm(config, channel_id, target))
+
+    async def _run_prewarm(self, config: RuntimeConfig, channel_id: int | None, target: int) -> None:
+        tasks: list = []
+        if channel_id is not None and channel_id not in self._children:
+            tasks.append(self._prewarm_primary(channel_id, config))
+        needed = max(0, target - len(self._overflow_idle))
+        for _ in range(needed):
+            tasks.append(self._prewarm_one_overflow(config))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _prewarm_primary(self, channel_id: int, config: RuntimeConfig) -> None:
+        lock = self._lock(channel_id)
+        if lock.locked() or channel_id in self._children:
+            return
+        try:
+            async with lock:
+                if channel_id in self._children:
+                    return
+                self._configs[channel_id] = config
+                child = await self._ensure_child(channel_id, config)
+                async with asyncio.timeout(15):
+                    await self._request(child, {"type": "get_state"})
+                child.last_used = time.monotonic()
+        except (TimeoutError, AgentError, asyncio.CancelledError):
+            await self._stop_child(channel_id)
+
+    async def _prewarm_one_overflow(self, config: RuntimeConfig) -> None:
+        if len(self._overflow_idle) >= MAX_OVERFLOW_IDLE:
+            return
+        child: _Child | None = None
+        try:
+            child = await self._spawn_overflow(config)
+            async with asyncio.timeout(15):
+                await self._request(child, {"type": "get_state"})
+            if len(self._overflow_idle) < MAX_OVERFLOW_IDLE and not child.broken and child.proc.returncode is None:
+                child.last_used = time.monotonic()
+                self._overflow_idle.append(child)
+                child = None
+        except (TimeoutError, AgentError, asyncio.CancelledError):
+            pass
+        finally:
+            if child is not None:
+                await self._terminate(child)
 
     async def dream(
         self, channel_id: int, config: RuntimeConfig, *, compact: bool = True
@@ -354,9 +581,17 @@ class AgentRuntime:
     async def shutdown_all(self) -> None:
         for channel_id in list(self._maintenance_tasks):
             self._cancel_maintenance(channel_id)
-        children = list(self._children.values())
+        bg = list(self._bg_tasks)
+        for task in bg:
+            task.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+        children = list(self._children.values()) + list(self._overflow_idle) + list(self._overflow_active)
         self._children.clear()
-        await asyncio.gather(*(self._terminate(child) for child in children))
+        self._overflow_idle.clear()
+        self._overflow_active.clear()
+        self._auth_written = None
+        await asyncio.gather(*(self._terminate(child) for child in children), return_exceptions=True)
 
     def reap_idle(self) -> None:
         now = time.monotonic()
@@ -370,30 +605,77 @@ class AgentRuntime:
             task = asyncio.create_task(self._terminate(child))
             self._reaper_tasks.add(task)
             task.add_done_callback(self._reaper_tasks.discard)
+        self._evict_excess_primaries()
+        kept: deque[_Child] = deque()
+        while self._overflow_idle:
+            child = self._overflow_idle.popleft()
+            if child.broken or child.proc.returncode is not None or now - child.last_used >= OVERFLOW_IDLE_SECONDS:
+                task = asyncio.create_task(self._terminate(child))
+                self._reaper_tasks.add(task)
+                task.add_done_callback(self._reaper_tasks.discard)
+            else:
+                kept.append(child)
+        self._overflow_idle = kept
 
-    def _schedule_maintenance(self, channel_id: int, child: _Child) -> None:
+    def _evict_excess_primaries(self, *, exclude: int | None = None) -> None:
+        cap = _max_primary_children()
+        if len(self._children) <= cap:
+            return
+        candidates = [
+            (child.last_used, cid, child)
+            for cid, child in self._children.items()
+            if cid != exclude and not self.is_primary_busy(cid)
+        ]
+        candidates.sort()
+        excess = len(self._children) - cap
+        for _, cid, child in candidates[:excess]:
+            if self._children.get(cid) is child and not self.is_primary_busy(cid):
+                del self._children[cid]
+                task = asyncio.create_task(self._terminate(child))
+                self._reaper_tasks.add(task)
+                task.add_done_callback(self._reaper_tasks.discard)
+
+    def _schedule_maintenance(self, channel_id: int, child: _Child, *, delay: float = MAINTENANCE_IDLE_SECONDS) -> None:
         existing = self._maintenance_tasks.get(channel_id)
         if existing is not None and not existing.done():
-            return
-        task = asyncio.create_task(self._run_maintenance(channel_id, child))
+            if channel_id in self._maintenance_sleeping:
+                existing.cancel()
+            else:
+                return
+        self._maintenance_sleeping.add(channel_id)
+        task = asyncio.create_task(self._run_maintenance(channel_id, child, delay))
         self._maintenance_tasks[channel_id] = task
         task.add_done_callback(lambda t: self._clear_maintenance(channel_id, t))
 
     def _clear_maintenance(self, channel_id: int, task: asyncio.Task) -> None:
         if self._maintenance_tasks.get(channel_id) is task:
             self._maintenance_tasks.pop(channel_id, None)
+            self._maintenance_sleeping.discard(channel_id)
 
     def _cancel_maintenance(self, channel_id: int) -> None:
+        self._maintenance_sleeping.discard(channel_id)
         task = self._maintenance_tasks.pop(channel_id, None)
         if task is not None and not task.done():
             task.cancel()
 
-    async def _run_maintenance(self, channel_id: int, child: _Child) -> None:
+    async def _run_maintenance(self, channel_id: int, child: _Child, delay: float) -> None:
         try:
-            async with self._lock(channel_id):
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._maintenance_tasks.get(channel_id) is asyncio.current_task():
+                self._maintenance_sleeping.discard(channel_id)
+        try:
+            lock = self._lock(channel_id)
+            if lock.locked():
+                return
+            async with lock:
                 if self._children.get(channel_id) is not child:
                     return
                 if child.broken or child.proc.returncode is not None:
+                    return
+                if delay > MAINTENANCE_URGENT_SECONDS and time.monotonic() - child.last_used < delay - 0.5:
                     return
                 await self._maybe_compact(channel_id, child)
         except asyncio.CancelledError:
@@ -409,13 +691,16 @@ class AgentRuntime:
         if child is None:
             child = await self._spawn(channel_id, config)
             self._children[channel_id] = child
+            self._evict_excess_primaries(exclude=channel_id)
         return child
 
-    @staticmethod
-    def _prepare_agent_dir(config: RuntimeConfig) -> Path:
+    def _prepare_agent_dir(self, config: RuntimeConfig) -> Path:
         root = Path(config.data_dir) / "pi"
         empty = root / "empty"
         agent_dir = root / "agent"
+        cache_key = (config.data_dir, config.provider, config.api_key)
+        if self._auth_written == cache_key and (agent_dir / "auth.json").exists() and empty.is_dir():
+            return agent_dir
         for directory in (root, empty, agent_dir):
             directory.mkdir(parents=True, exist_ok=True)
             os.chmod(directory, 0o700)
@@ -428,6 +713,7 @@ class AgentRuntime:
         with os.fdopen(fd, "w") as f:
             json.dump({config.provider: {"type": "api_key", "key": auth_key}}, f)
         os.replace(tmp_path, agent_dir / "auth.json")
+        self._auth_written = cache_key
         return agent_dir
 
     @staticmethod
@@ -444,15 +730,10 @@ class AgentRuntime:
             env["EXA_API_KEY"] = config.exa_api_key
         return env
 
-    async def _spawn(self, channel_id: int, config: RuntimeConfig) -> _Child:
-        agent_dir = self._prepare_agent_dir(config)
-        root = agent_dir.parent
-        sessions = root / "sessions" / str(channel_id)
-        sessions.mkdir(parents=True, exist_ok=True)
-        os.chmod(sessions, 0o700)
-
+    def _channel_env(self, config: RuntimeConfig, agent_dir: Path, channel_id: int | None = None) -> dict[str, str]:
         env = self._base_env(config, agent_dir)
-        env["ATELIER_CHANNEL_ID"] = str(channel_id)
+        if channel_id is not None:
+            env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
         if config.cloudflare_account_id:
             env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
@@ -462,7 +743,16 @@ class AgentRuntime:
             env["ATELIER_PAGES_PROJECT"] = config.pages_project
         if config.pages_domain:
             env["ATELIER_PAGES_DOMAIN"] = config.pages_domain
+        return env
 
+    async def _spawn(self, channel_id: int, config: RuntimeConfig) -> _Child:
+        agent_dir = self._prepare_agent_dir(config)
+        root = agent_dir.parent
+        sessions = root / "sessions" / str(channel_id)
+        sessions.mkdir(parents=True, exist_ok=True)
+        os.chmod(sessions, 0o700)
+
+        env = self._channel_env(config, agent_dir, channel_id=channel_id)
         args = [
             self.pi_bin,
             *PI_FLAGS,
@@ -479,6 +769,26 @@ class AgentRuntime:
             self.tools_path,
         ]
         return await self._start(args, root / "empty", env, config, label=f"channel:{channel_id}")
+
+    async def _spawn_overflow(self, config: RuntimeConfig) -> _Child:
+        agent_dir = self._prepare_agent_dir(config)
+        root = agent_dir.parent
+        self._overflow_seq += 1
+        env = self._channel_env(config, agent_dir, channel_id=None)
+        args = [
+            self.pi_bin,
+            *PI_FLAGS,
+            "--provider",
+            config.provider,
+            "--model",
+            config.model,
+            "--system-prompt",
+            config.system_prompt,
+            "--no-session",
+            "-e",
+            self.tools_path,
+        ]
+        return await self._start(args, root / "empty", env, config, label=f"overflow:{self._overflow_seq}")
 
     async def _start(
         self, args: list[str], cwd: Path, env: dict[str, str], config: RuntimeConfig, *, label: str
@@ -529,6 +839,7 @@ class AgentRuntime:
             payload["images"] = images
         await self._send(child, payload)
         delivery = ""
+        assistant_text = ""
         error = ""
         text_buf = ""
         thinking_buf = ""
@@ -574,6 +885,13 @@ class AgentRuntime:
                     # Only the final assistant message counts: an error after a tool call fails the turn.
                     failed = msg.get("stopReason") == "error"
                     error = str(msg.get("errorMessage") or "the model call failed") if failed else ""
+                    assistant_text = _extract_assistant_text(msg)
+                    ctx_tokens = _extract_context_tokens(msg)
+                    if ctx_tokens > 0:
+                        child.last_context_tokens = ctx_tokens
+                        child.turns_since_stats = 0
+                    else:
+                        child.turns_since_stats += 1
                     text_buf = ""
                     thinking_buf = ""
                     last_text_check = 0
@@ -586,8 +904,10 @@ class AgentRuntime:
                 break
         if error:
             raise AgentError(self._safe(child, error[:300]))
-        response = await self._request(child, {"type": "get_last_assistant_text"})
-        text = ((response.get("data") or {}).get("text") or delivery or "").strip()
+        text = (assistant_text or delivery).strip()
+        if not text:
+            response = await self._request(child, {"type": "get_last_assistant_text"})
+            text = ((response.get("data") or {}).get("text") or "").strip()
         if not text:
             raise AgentError("the agent did not answer")
         if guard_output and (len(text) > max_chars or _has_repetition_loop(text)):
@@ -649,10 +969,14 @@ class AgentRuntime:
     async def _maybe_compact(self, channel_id: int, child: _Child) -> None:
         try:
             async with asyncio.timeout(TURN_TIMEOUT):
+                child.turns_since_stats = 0
                 stats = await self._request(child, {"type": "get_session_stats"})
                 tokens = ((stats.get("data") or {}).get("contextUsage") or {}).get("tokens")
+                if isinstance(tokens, (int, float)):
+                    child.last_context_tokens = int(tokens)
                 if isinstance(tokens, (int, float)) and tokens > COMPACT_AT_TOKENS:
-                    await self._dream_and_compact(channel_id, child, compact=True)
+                    result = await self._dream_and_compact(channel_id, child, compact=True)
+                    child.last_context_tokens = result.tokens_after or 0
         except TimeoutError:
             await self._stop_child(channel_id)
         except AgentError:

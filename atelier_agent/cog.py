@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 import os
 import re
 import shutil
@@ -26,7 +27,7 @@ from .prompt import (
     format_reply,
     speaker_label,
 )
-from .runtime import JOB_CANCELLED, AgentError, AgentRuntime, RuntimeConfig
+from .runtime import JOB_CANCELLED, REACTION_TIMEOUT, AgentError, AgentRuntime, RuntimeConfig, scrub_secrets
 from .store import MAX_ACTIVE_JOBS, CodingJob, PendingFile, PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
@@ -49,6 +50,9 @@ REACTION_ENGAGED_CAP = 500
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_JOB_NOTES = 5
+MAX_CHANNEL_CONCURRENCY = 5
+OVERFLOW_BOT_MSG_CAP = 200
+PUBLISH_TIMEOUT = 60
 _NO_REPLY_RE = re.compile(re.escape(NO_REPLY_TOKEN), re.IGNORECASE)
 _STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
@@ -60,6 +64,13 @@ runtime: AgentRuntime | None = None
 _bot: discord.Bot | None = None
 _guild_id: int | None = None
 _channel_locks: dict[int, asyncio.Lock] = {}
+_channel_overflow_sems: dict[int, asyncio.Semaphore] = {}
+_overflow_bot_msgs: OrderedDict[int, None] = OrderedDict()
+_typing_counts: dict[int, int] = {}
+_typing_events: dict[int, asyncio.Event] = {}
+_typing_tasks: dict[int, asyncio.Task] = {}
+_publish_lock: asyncio.Lock | None = None
+_turn_seq = 0
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
 # Finished coding jobs the channel's agent hears about on its next turn.
@@ -74,6 +85,79 @@ def _strip_no_reply(text: str) -> str:
 
 def _channel_lock(channel_id: int) -> asyncio.Lock:
     return _channel_locks.setdefault(channel_id, asyncio.Lock())
+
+
+def _overflow_sem(channel_id: int) -> asyncio.Semaphore:
+    return _channel_overflow_sems.setdefault(
+        channel_id, asyncio.Semaphore(max(1, MAX_CHANNEL_CONCURRENCY - 1))
+    )
+
+
+def _next_turn_slot(trigger_id: int) -> str:
+    global _turn_seq
+    _turn_seq += 1
+    return f"{trigger_id}:{_turn_seq}"
+
+
+def _mark_overflow_bot_msg(message_id: int) -> None:
+    _overflow_bot_msgs[message_id] = None
+    _overflow_bot_msgs.move_to_end(message_id)
+    while len(_overflow_bot_msgs) > OVERFLOW_BOT_MSG_CAP:
+        _overflow_bot_msgs.popitem(last=False)
+
+
+def _get_publish_lock() -> asyncio.Lock:
+    global _publish_lock
+    if _publish_lock is None:
+        _publish_lock = asyncio.Lock()
+    return _publish_lock
+
+
+async def _typing_loop(channel: discord.abc.Messageable, stop_event: asyncio.Event) -> None:
+    cid = channel.id
+    try:
+        while _typing_counts.get(cid, 0) > 0:
+            try:
+                await channel.trigger_typing()
+            except discord.HTTPException:
+                pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=8.0)
+                break
+            except TimeoutError:
+                continue
+    finally:
+        if _typing_tasks.get(cid) is asyncio.current_task():
+            _typing_tasks.pop(cid, None)
+
+
+class _ChannelTyping:
+    """Non-blocking, deduplicated typing indicator so concurrent turns don't stall or spam /typing."""
+
+    def __init__(self, channel: discord.abc.Messageable) -> None:
+        self.channel = channel
+
+    async def __aenter__(self):
+        cid = self.channel.id
+        _typing_counts[cid] = _typing_counts.get(cid, 0) + 1
+        task = _typing_tasks.get(cid)
+        if task is None or task.done():
+            ev = asyncio.Event()
+            _typing_events[cid] = ev
+            _typing_tasks[cid] = asyncio.create_task(_typing_loop(self.channel, ev))
+        return self
+
+    async def __aexit__(self, *_exc):
+        cid = self.channel.id
+        remaining = _typing_counts.get(cid, 1) - 1
+        if remaining <= 0:
+            _typing_counts.pop(cid, None)
+            _typing_tasks.pop(cid, None)
+            ev = _typing_events.pop(cid, None)
+            if ev is not None:
+                ev.set()
+        else:
+            _typing_counts[cid] = remaining
 
 
 def _normalize_summon_word(raw: str) -> str:
@@ -276,19 +360,26 @@ def _trim(messages: list[StoredMessage], limit: int) -> list[StoredMessage]:
 
 async def _read_images(attachments: list[discord.Attachment]) -> list[dict]:
     """Image attachments as core ImageContent dicts. Core downsizes them before they reach the model."""
-    images = []
+    eligible: list[tuple[discord.Attachment, str]] = []
     for attachment in attachments:
         mime = (attachment.content_type or "").split(";")[0].strip()
         if mime not in IMAGE_TYPES or attachment.size > MAX_IMAGE_BYTES:
             continue
+        eligible.append((attachment, mime))
+        if len(eligible) == MAX_IMAGES:
+            break
+    if not eligible:
+        return []
+
+    async def _fetch(attachment: discord.Attachment, mime: str) -> dict | None:
         try:
             data = await attachment.read()
         except discord.HTTPException:
-            continue
-        images.append({"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime})
-        if len(images) == MAX_IMAGES:
-            break
-    return images
+            return None
+        return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime}
+
+    results = await asyncio.gather(*(_fetch(att, mime) for att, mime in eligible))
+    return [img for img in results if img is not None]
 
 
 async def _apply_pending_reactions(
@@ -325,6 +416,78 @@ async def _apply_pending_reactions(
             store.add_reaction(target.id, guild.id, channel.id, bot_id, _emoji_key(resolved))
 
 
+def _build_turn_payload(
+    channel: discord.abc.Messageable,
+    trigger: discord.Message,
+    author,
+    prompt: str,
+    images: list[dict],
+    reply: str,
+    tz_name: str | None,
+    tz_info,
+    bot_id: int | None,
+    *,
+    reaction_event: bool,
+    use_primary: bool,
+) -> str:
+    if use_primary:
+        seen = store.last_seen(channel.id)
+        # The primary session already has its own replies in history, but needs any overflow replies too.
+        background = [
+            m
+            for m in store.messages_after(channel.id, seen, 40)
+            if (m.id != trigger.id if reaction_event else m.id < trigger.id)
+            and (not m.is_bot or m.id in _overflow_bot_msgs)
+        ]
+    else:
+        # Overflow workers are stateless (--no-session), so give them recent channel history including Nib's replies.
+        # For reactions on older messages, show the latest channel history instead of stopping at the old message id.
+        if reaction_event:
+            background = [m for m in store.recent_messages(channel.id, None, 30) if m.id != trigger.id]
+        else:
+            background = store.recent_messages(channel.id, trigger.id, 30)
+    trimmed = _trim(background, 6000)
+    bg_reactions = store.reactions_for_messages([m.id for m in trimmed])
+    speaker_ids = {author.id, *(m.author_id for m in trimmed if not m.is_bot)}
+    if trigger.author.id != bot_id:
+        speaker_ids.add(trigger.author.id)
+    memories_list = store.relevant_memories(_guild_id, speaker_ids)
+    profile_ids = (
+        speaker_ids
+        | {uid for rx in bg_reactions.values() for _, uid in rx}
+        | {mem.author_id for mem in memories_list if mem.author_id is not None}
+    )
+    profiles = store.get_profiles(profile_ids)
+    context = format_context(
+        trimmed,
+        tz=tz_info,
+        zone_label=tz_name or "UTC",
+        profiles=profiles,
+        reactions=bg_reactions,
+        bot_id=bot_id,
+    )
+    memories_block = format_memories(memories_list, profiles)
+    if not reaction_event:
+        notes = _job_notes.pop(channel.id, []) if use_primary else list(_job_notes.get(channel.id, []))
+        notes_block = format_job_notes(notes)
+        context = "\n\n".join(block for block in (notes_block, context) if block)
+    return build_turn(
+        _discord_name(author),
+        author.id,
+        getattr(channel, "name", None) or "unknown",
+        context,
+        prompt,
+        len(images),
+        reply,
+        user_tz=tz_name,
+        tz=tz_info,
+        user_handle=author.name,
+        memories=memories_block,
+        message_id=trigger.id,
+        reaction_event=reaction_event,
+    )
+
+
 async def _run_turn(
     trigger: discord.Message,
     prompt: str,
@@ -348,95 +511,86 @@ async def _run_turn(
         tz_name = None
 
     bot_id = _bot.user.id if _bot and _bot.user else None
+    turn_slot = _next_turn_slot(trigger.id)
     pending: list[PendingReaction] = []
     pending_files: list[PendingFile] = []
     jobs: list[CodingJob] = []
+    answer_error: AgentError | None = None
 
-    async with _channel_lock(channel.id):
-        seen = store.last_seen(channel.id)
-        # The agent's own replies are already in its session history.
-        background = [
-            m for m in store.messages_after(channel.id, seen, 40)
-            if (m.id != trigger.id if reaction_event else m.id < trigger.id) and not m.is_bot
-        ]
-        trimmed = _trim(background, 6000)
-        bg_reactions = store.reactions_for_messages([m.id for m in trimmed])
-        speaker_ids = {author.id, *(m.author_id for m in trimmed)}
-        if trigger.author.id != bot_id:
-            speaker_ids.add(trigger.author.id)
-        memories_list = store.relevant_memories(_guild_id, speaker_ids)
-        profile_ids = (
-            speaker_ids
-            | {uid for rx in bg_reactions.values() for _, uid in rx}
-            | {mem.author_id for mem in memories_list if mem.author_id is not None}
+    async def _execute_on_lane(images: list[dict], *, use_primary: bool) -> str:
+        nonlocal answer_error, pending, pending_files, jobs
+        turn = _build_turn_payload(
+            channel,
+            trigger,
+            author,
+            prompt,
+            images,
+            reply,
+            tz_name,
+            tz_info,
+            bot_id,
+            reaction_event=reaction_event,
+            use_primary=use_primary,
         )
-        profiles = store.get_profiles(profile_ids)
-        context = format_context(
-            trimmed,
-            tz=tz_info,
-            zone_label=tz_name or "UTC",
-            profiles=profiles,
-            reactions=bg_reactions,
-            bot_id=bot_id,
-        )
-        memories_block = format_memories(memories_list, profiles)
-        if not reaction_event:
-            notes_block = format_job_notes(_job_notes.pop(channel.id, []))
-            context = "\n\n".join(block for block in (notes_block, context) if block)
-
-        answer_error: AgentError | None = None
-
-        async def _ask() -> str:
-            nonlocal answer_error, pending_files, jobs
-            images = await _read_images(attachments or [])
-            turn = build_turn(
-                _discord_name(author),
-                author.id,
-                getattr(channel, "name", None) or "unknown",
-                context,
-                prompt,
-                len(images),
-                reply,
-                user_tz=tz_name,
-                tz=tz_info,
-                user_handle=author.name,
-                memories=memories_block,
-                message_id=trigger.id,
-                reaction_event=reaction_event,
-            )
-            store.clear_pending_reactions(channel.id)
-            store.clear_pending_files(channel.id)
-            store.clear_pending_jobs(channel.id)
-            try:
-                ans = await runtime.ask(channel.id, config, turn, images)
+        store.clear_pending_reactions(channel.id, turn_slot)
+        store.clear_pending_files(channel.id, turn_slot)
+        store.clear_pending_jobs(channel.id, turn_slot)
+        try:
+            if use_primary:
+                ans = await runtime.ask(channel.id, config, turn, images, turn_slot=turn_slot)
                 if not reaction_event:
                     store.set_last_seen(channel.id, trigger.id)
-                return ans
-            except AgentError as e:
-                answer_error = e
-                return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
-            finally:
-                if reaction_event:
-                    store.clear_pending_files(channel.id)
-                    store.clear_pending_jobs(channel.id)
-                else:
-                    pending_files = store.pop_pending_files(channel.id)
-                    jobs = store.claim_pending_jobs(channel.id, author.id, trigger.id)
+            else:
+                ans = await runtime.ask_overflow(
+                    channel.id,
+                    config,
+                    turn,
+                    images,
+                    turn_slot=turn_slot,
+                    timeout=REACTION_TIMEOUT if reaction_event else None,
+                )
+            return ans
+        except AgentError as e:
+            answer_error = e
+            return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
+        finally:
+            pending = store.pop_pending_reactions(channel.id, turn_slot)
+            if reaction_event:
+                store.clear_pending_files(channel.id, turn_slot)
+                store.clear_pending_jobs(channel.id, turn_slot)
+            else:
+                pending_files = store.pop_pending_files(channel.id, turn_slot)
+                jobs = store.claim_pending_jobs(channel.id, author.id, trigger.id, turn_slot)
 
-        if reaction_event:
-            answer = await _ask()
+    primary_lock = _channel_lock(channel.id)
+    if reaction_event:
+        # Run silent reaction-join turns on a stateless overflow worker so they never block
+        # the primary channel lock or pollute the persistent session's context window.
+        sem = _overflow_sem(channel.id)
+        if primary_lock.locked() or runtime.is_primary_busy(channel.id) or sem.locked():
+            return
+        async with sem:
+            answer = await _execute_on_lane([], use_primary=False)
+        await _apply_pending_reactions(channel, trigger, pending)
+        return
+
+    use_primary = False
+    async with _ChannelTyping(channel):
+        images = await _read_images(attachments or [])
+        if not primary_lock.locked() and not runtime.is_primary_busy(channel.id):
+            use_primary = True
+            async with primary_lock:
+                answer = await _execute_on_lane(images, use_primary=True)
         else:
-            async with channel.typing():
-                answer = await _ask()
-        pending = store.pop_pending_reactions(channel.id)
+            async with _overflow_sem(channel.id):
+                answer = await _execute_on_lane(images, use_primary=False)
 
     await _apply_pending_reactions(channel, trigger, pending)
-    if reaction_event:
-        return
     for job in jobs:
         _launch_job(job, trigger, author, config)
     if answer_error is not None and (pending or pending_files) and str(answer_error) == "the agent did not answer":
-        store.set_last_seen(channel.id, trigger.id)
+        if use_primary:
+            store.set_last_seen(channel.id, trigger.id)
         answer = ""
     answer = _strip_no_reply(answer)
     if not answer and not pending_files:
@@ -451,11 +605,13 @@ async def _run_turn(
         if index == 0:
             if pending_files:
                 files = [discord.File(io.BytesIO(file.data), filename=file.filename) for file in pending_files]
-                await trigger.reply(chunk, files=files, allowed_mentions=NO_MENTIONS)
+                sent = await trigger.reply(chunk, files=files, allowed_mentions=NO_MENTIONS)
             else:
-                await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
+                sent = await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
         else:
-            await channel.send(chunk, allowed_mentions=NO_MENTIONS)
+            sent = await channel.send(chunk, allowed_mentions=NO_MENTIONS)
+        if not use_primary and sent is not None:
+            _mark_overflow_bot_msg(sent.id)
 
 
 def _launch_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
@@ -539,6 +695,71 @@ async def _deliver_job(job: CodingJob, trigger: discord.Message, author, text: s
         await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
 
 
+def _pages_configured(config: RuntimeConfig) -> bool:
+    return bool(config.cloudflare_account_id and config.cloudflare_api_token and config.pages_project)
+
+
+async def _publish_site(config: RuntimeConfig, site_name: str) -> str:
+    """Publish saved websites via site-publisher.ts directly, without an extra LLM turn."""
+    script = Path(__file__).parent / "pi" / "publish-site.ts"
+    node_bin = shutil.which("node") or "node"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
+    }
+    env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
+    env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
+    env["CLOUDFLARE_API_TOKEN"] = config.cloudflare_api_token
+    env["ATELIER_PAGES_PROJECT"] = config.pages_project
+    if config.pages_domain:
+        env["ATELIER_PAGES_DOMAIN"] = config.pages_domain
+
+    async with _get_publish_lock():
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                node_bin,
+                "--experimental-strip-types",
+                str(script),
+                site_name,
+                cwd=str(script.parent),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise AgentError(f"cannot start publisher: {exc}") from None
+        try:
+            async with asyncio.timeout(PUBLISH_TIMEOUT):
+                stdout, stderr = await proc.communicate()
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise AgentError("publishing timed out") from None
+
+    if proc.returncode != 0:
+        err = scrub_secrets(config, stderr.decode("utf-8", "replace").strip()[:300])
+        raise AgentError(err or "publish failed")
+    try:
+        data = json.loads(stdout.decode("utf-8", "replace").strip())
+        url = str(data.get("url") or "").strip()
+    except (ValueError, AttributeError):
+        url = ""
+    if not url:
+        raise AgentError("publisher did not return a URL")
+    return url
+
+
+def _prewarm_runtime() -> None:
+    if store is None or runtime is None:
+        return
+    cfg = _config()
+    if not _configured(cfg):
+        return
+    channel_id = store.last_active_channel_id(_guild_id) if _guild_id is not None else None
+    runtime.prewarm(cfg, channel_id=channel_id)
+
+
 async def _run_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
     requester = speaker_label(_discord_name(author), author.id, author.name)
     kind = "website job" if job.site_name else "coding job"
@@ -568,6 +789,8 @@ async def _run_job(job: CodingJob, trigger: discord.Message, author, config: Run
     summary = _strip_no_reply(summary)
     files: list[tuple[str, bytes]] = []
     files_note = ""
+    published_url = ""
+    publish_error = ""
     try:
         if job.site_name:
             names = await asyncio.to_thread(_workspace_names, job, config.data_dir)
@@ -582,13 +805,23 @@ async def _run_job(job: CodingJob, trigger: discord.Message, author, config: Run
             summary, status = str(e) if isinstance(e, ValueError) else "couldn't save the site", "failed"
         else:
             files_note = "couldn't read the files"
+    if job.site_name and status == "done" and _pages_configured(config):
+        try:
+            published_url = await _publish_site(config, job.site_name)
+        except AgentError as e:
+            publish_error = str(e)
     store.finish_job(job.id, status, summary)
 
     header = f"-# {_job_label(job)}"
     if status == "done":
         body = summary or "done"
         if job.site_name:
-            body += f"\n-# saved as `{job.site_name}`, ask me to publish it for a live link"
+            if published_url:
+                body += f"\n-# live at {published_url}"
+            elif publish_error:
+                body += f"\n-# saved as `{job.site_name}`, publish failed: {publish_error}"
+            else:
+                body += f"\n-# saved as `{job.site_name}` (cloudflare pages not configured)"
     else:
         body = f"cancelled that {kind}" if status == "cancelled" else f"that {kind} failed: {summary}"
         if files:
@@ -604,6 +837,8 @@ async def _run_job(job: CodingJob, trigger: discord.Message, author, config: Run
     listed = ", ".join(names[:8]) + (f" (+{len(names) - 8} more)" if len(names) > 8 else "")
     what = f'website "{job.site_name}"' if job.site_name else f'"{job.title}"'
     note = f"#{job.id} {what} for {requester}: {status}. {summary[:400]}"
+    if published_url:
+        note += f" live at {published_url}"
     if listed:
         note += f" files: {listed}"
     notes = _job_notes.setdefault(trigger.channel.id, [])
@@ -669,6 +904,7 @@ class _KeyModal(discord.ui.Modal):
         store.set_setting(self.key, self.value.value.strip())
         await interaction.response.send_message(f"{self.key} saved.", ephemeral=True)
         await runtime.shutdown_all()
+        _prewarm_runtime()
 
 
 class _PagesModal(discord.ui.Modal):
@@ -694,6 +930,7 @@ class _PagesModal(discord.ui.Modal):
         store.set_setting("pages_domain", self.domain.value.strip().removeprefix("https://").removeprefix("http://").strip("/"))
         await interaction.response.send_message("cloudflare pages configuration saved.", ephemeral=True)
         await runtime.shutdown_all()
+        _prewarm_runtime()
 
 
 def setup(bot: discord.Bot) -> None:
@@ -722,6 +959,7 @@ def setup(bot: discord.Bot) -> None:
         if not _reaper.is_running():
             _reaper.start()
         _sync_emojis_from_guild(bot.get_guild(_guild_id))
+        _prewarm_runtime()
         await _report_interrupted_jobs()
 
     @bot.listen("on_guild_emojis_update")
@@ -842,7 +1080,11 @@ def setup(bot: discord.Bot) -> None:
             return
         if now - _reaction_cooldowns.get(payload.channel_id, 0.0) < REACTION_COOLDOWN_SECONDS:
             return
-        if _channel_lock(payload.channel_id).locked():
+        if (
+            _channel_lock(payload.channel_id).locked()
+            or runtime.is_primary_busy(payload.channel_id)
+            or _overflow_sem(payload.channel_id).locked()
+        ):
             return
 
         rx_list = store.reactions_for_messages([payload.message_id]).get(payload.message_id, [])
@@ -1179,6 +1421,7 @@ def setup(bot: discord.Bot) -> None:
         store.set_setting("provider", value)
         await ctx.respond(f"provider set to {value}", ephemeral=True)
         await runtime.shutdown_all()
+        _prewarm_runtime()
 
     @admin_group.command(name="model", description="Set the LLM model")
     async def admin_model(
@@ -1191,6 +1434,7 @@ def setup(bot: discord.Bot) -> None:
         store.set_setting("model", value)
         await ctx.respond(f"model set to {value}", ephemeral=True)
         await runtime.shutdown_all()
+        _prewarm_runtime()
 
     @admin_group.command(name="apikey", description="Set the LLM API key")
     async def admin_apikey(ctx: discord.ApplicationContext):
