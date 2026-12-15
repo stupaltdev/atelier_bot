@@ -20,7 +20,39 @@ def skill_dirs(data_dir: str) -> tuple[str, ...]:
     return tuple(str(d.resolve()) for d in (BUNDLED_DIR, Path(data_dir) / "skills") if d.is_dir())
 
 
+_SKILL_CACHE: dict[tuple[str, ...], tuple[tuple, list[Skill]]] = {}
+
+
+def _skills_signature(dirs: tuple[str, ...]) -> tuple:
+    sig: list[tuple] = []
+    for root in dirs:
+        root_path = Path(root)
+        try:
+            root_mtime = root_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        entries: list[tuple[str, int, int]] = []
+        try:
+            for entry in sorted(root_path.iterdir()):
+                if not NAME_RE.match(entry.name):
+                    continue
+                skill_md = entry / "SKILL.md"
+                try:
+                    st = skill_md.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+        sig.append((root, root_mtime, tuple(entries)))
+    return tuple(sig)
+
+
 def load_skills(dirs: tuple[str, ...]) -> list[Skill]:
+    sig = _skills_signature(dirs)
+    cached = _SKILL_CACHE.get(dirs)
+    if cached is not None and cached[0] == sig:
+        return list(cached[1])
     skills: dict[str, Skill] = {}
     for root in dirs:
         for entry in sorted(Path(root).iterdir()):
@@ -33,7 +65,9 @@ def load_skills(dirs: tuple[str, ...]) -> list[Skill]:
                 print(f"atelier agent: skipping skill {skill_md}: needs name: {entry.name} and a description")
                 continue
             skills[entry.name] = Skill(entry.name, description, skill_md)
-    return sorted(skills.values(), key=lambda s: s.name)
+    loaded = sorted(skills.values(), key=lambda s: s.name)
+    _SKILL_CACHE[dirs] = (sig, loaded)
+    return list(loaded)
 
 
 def skills_prompt(skills: list[Skill]) -> str:

@@ -335,7 +335,7 @@ async def sticker(
     await ctx.defer()
     try:
         data = await image.read()
-        result = apply_sticker(data, STICKERS[sticker], corner, size, output_format)
+        result = await asyncio.to_thread(apply_sticker, data, STICKERS[sticker], corner, size, output_format)
     except Exception as e:
         await ctx.followup.send(f"Couldn't process that image: {e}")
         return

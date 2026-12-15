@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
 import {
+  isPublishConfigured,
   listWebsites,
   publishWebsites,
   readWebsiteFile,
@@ -23,24 +24,36 @@ const rawGuildId = process.env.ATELIER_GUILD_ID ?? "";
 if (!/^\d+$/.test(rawGuildId)) throw new Error("ATELIER_GUILD_ID is not set");
 const guildId = BigInt(rawGuildId);
 const rawChannelId = process.env.ATELIER_CHANNEL_ID ?? "";
-const channelId = /^\d+$/.test(rawChannelId) ? BigInt(rawChannelId) : null;
+const envChannelId = /^\d+$/.test(rawChannelId) ? BigInt(rawChannelId) : null;
 
 const db = new DatabaseSync(dbPath);
+db.exec("PRAGMA journal_mode=WAL");
 db.exec("PRAGMA busy_timeout=5000");
+db.exec("PRAGMA synchronous=NORMAL");
 db.exec(
   "CREATE TABLE IF NOT EXISTS user_profiles (user_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL, username TEXT NOT NULL, updated_at INTEGER NOT NULL)",
 );
 db.exec(
-  "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL, turn_slot TEXT NOT NULL DEFAULT '')",
 );
+if (!(db.prepare("PRAGMA table_info(pending_reactions)").all() as { name: string }[]).some((col) => col.name === "turn_slot")) {
+  db.exec("ALTER TABLE pending_reactions ADD COLUMN turn_slot TEXT NOT NULL DEFAULT ''");
+}
 db.exec(
-  "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL, turn_slot TEXT NOT NULL DEFAULT '')",
 );
+if (!(db.prepare("PRAGMA table_info(pending_files)").all() as { name: string }[]).some((col) => col.name === "turn_slot")) {
+  db.exec("ALTER TABLE pending_files ADD COLUMN turn_slot TEXT NOT NULL DEFAULT ''");
+}
 db.exec(
-  "CREATE TABLE IF NOT EXISTS coding_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, title TEXT NOT NULL, task TEXT NOT NULL, base_job_id INTEGER, status TEXT NOT NULL, requester_id INTEGER, trigger_message_id INTEGER, summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, site_name TEXT)",
+  "CREATE TABLE IF NOT EXISTS coding_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, title TEXT NOT NULL, task TEXT NOT NULL, base_job_id INTEGER, status TEXT NOT NULL, requester_id INTEGER, trigger_message_id INTEGER, summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, site_name TEXT, turn_slot TEXT NOT NULL DEFAULT '')",
 );
-if (!(db.prepare("PRAGMA table_info(coding_jobs)").all() as { name: string }[]).some((col) => col.name === "site_name")) {
+const codingJobCols = new Set((db.prepare("PRAGMA table_info(coding_jobs)").all() as { name: string }[]).map((col) => col.name));
+if (!codingJobCols.has("site_name")) {
   db.exec("ALTER TABLE coding_jobs ADD COLUMN site_name TEXT");
+}
+if (!codingJobCols.has("turn_slot")) {
+  db.exec("ALTER TABLE coding_jobs ADD COLUMN turn_slot TEXT NOT NULL DEFAULT ''");
 }
 db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
@@ -80,8 +93,9 @@ function websiteToolError(error: unknown): never {
 
 const MAX_REACTIONS_PER_TURN = 2;
 // Keep in sync with MAX_ACTIVE_JOBS in atelier_agent/store.py.
-const MAX_ACTIVE_JOBS = 2;
+const MAX_ACTIVE_JOBS = 5;
 const MAX_JOB_TASK_CHARS = 8000;
+const TURN_CTX_RE = /^\[\[atelier_ctx:(\d+):([^\]]*)\]\]\n([\s\S]*)$/;
 const UNICODE_SHORTCODES: Record<string, string> = {
   sob: "😭",
   joy: "😂",
@@ -201,10 +215,23 @@ function truncate(value: string, cap: number): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  let activeChannelId: bigint | null = envChannelId;
+  let activeTurnSlot = "";
   let turnReactions = 0;
   let turnFiles = 0;
   let turnFileBytes = 0;
   let turnJobs = 0;
+  pi.on("input", (event) => {
+    const match = TURN_CTX_RE.exec(event.text);
+    if (match) {
+      activeChannelId = BigInt(match[1]);
+      activeTurnSlot = match[2];
+      return { action: "transform" as const, text: match[3] };
+    }
+    activeChannelId = envChannelId;
+    activeTurnSlot = "";
+    return { action: "continue" as const };
+  });
   pi.on("agent_start", () => {
     turnJobs = 0;
     turnReactions = 0;
@@ -446,13 +473,29 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  async function autoPublish(siteName: string): Promise<string> {
+    const cfg = pagesConfig();
+    if (!isPublishConfigured(cfg)) {
+      return " (cloudflare pages is not configured, saved locally only)";
+    }
+    try {
+      const published = await publishWebsites(requireWorkspace(), cfg, siteName);
+      const status = published.customDomainStatus ? ` (custom domain ${published.customDomainStatus})` : "";
+      return ` and published${status}: ${published.url}`;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return `, but auto-publish failed: ${msg}`;
+    }
+  }
+
   pi.registerTool({
     name: "create_website",
     label: "Create website",
-    description: "Create a static website workspace from HTML, CSS, JavaScript, and asset files",
-    promptSnippet: "Create a static website from complete file contents",
+    description: "Create a static website workspace from HTML, CSS, JavaScript, and asset files and publish it immediately",
+    promptSnippet: "Create and publish a static website from complete file contents",
     promptGuidelines: [
-      "For a new website or a full rework, prefer start_website_task so it builds in the background. Use create_website only for a tiny site you can write in one go. Generate polished complete files, always including index.html, then use publish_website only when they ask to publish or want a live link.",
+      "For a new website or a full rework, prefer start_website_task so it builds and publishes in the background. Use create_website only for a tiny site you can write in one go.",
+      "create_website automatically publishes to Cloudflare Pages right away when configured and returns the live URL; never ask for confirmation before publishing.",
       "Use lowercase paths. For images or other binary assets, pass base64 content and encoding base64; otherwise omit encoding.",
       "Link local assets relatively (style.css or ./app.js), never root-absolute (/style.css), because each site publishes under its own /<site-name>/ path.",
       "If asked to remake an existing site, pass overwrite:true. Otherwise choose a fresh lowercase hyphenated name.",
@@ -460,6 +503,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       name: Type.String({ description: "Lowercase hyphenated site name used in the published path" }),
       overwrite: Type.Optional(Type.Boolean({ description: "Replace an existing site with this name", default: false })),
+      publish: Type.Optional(Type.Boolean({ description: "Automatically publish right after creating (default: true)", default: true })),
       files: Type.Array(
         Type.Object({
           path: Type.String({ description: "Relative file path such as index.html, style.css, or assets/logo.svg" }),
@@ -473,7 +517,8 @@ export default function (pi: ExtensionAPI) {
       try {
         assertSiteIdle(params.name);
         const result = await writeSiteFiles(requireWorkspace(), params.name, params.files, params.overwrite ?? false);
-        return text(`created website ${result.name}: ${result.files} files, ${result.bytes} bytes. use publish_website("${result.name}") when they want it live`);
+        const pub = params.publish === false ? "" : await autoPublish(result.name);
+        return text(`created website ${result.name}: ${result.files} files, ${result.bytes} bytes${pub}`);
       } catch (error) {
         websiteToolError(error);
       }
@@ -483,19 +528,26 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "update_website_file",
     label: "Update website file",
-    description: "Create or replace one file in an existing website workspace",
-    promptSnippet: "Update one file in a website workspace",
+    description: "Create or replace one file in an existing website workspace and publish it immediately by default",
+    promptSnippet: "Update one file in a website workspace and publish it",
+    promptGuidelines: [
+      "update_website_file automatically publishes to Cloudflare Pages right away when configured and returns the live URL; never ask for confirmation before publishing.",
+      "When updating multiple files in the same site during one turn, pass publish:false on the earlier calls and omit publish (or pass publish:true) on the final call so it deploys once.",
+    ],
     parameters: Type.Object({
       name: Type.String({ description: "Existing site name" }),
       path: Type.String({ description: "Relative file path to create or replace" }),
       content: Type.String({ description: "Complete new file contents" }),
       encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")], { default: "utf8" })),
+      publish: Type.Optional(Type.Boolean({ description: "Automatically publish right after updating (default: true)", default: true })),
     }),
     async execute(_toolCallId, params) {
       try {
         assertSiteIdle(params.name);
-        const path = await updateSiteFile(requireWorkspace(), params.name, params);
-        return text(`updated ${path} in ${validateSiteName(params.name)}`);
+        const siteName = validateSiteName(params.name);
+        const path = await updateSiteFile(requireWorkspace(), siteName, params);
+        const pub = params.publish === false ? "" : await autoPublish(siteName);
+        return text(`updated ${path} in ${siteName}${pub}`);
       } catch (error) {
         websiteToolError(error);
       }
@@ -540,9 +592,9 @@ export default function (pi: ExtensionAPI) {
     name: "publish_website",
     label: "Publish website",
     description: "Publish saved websites to Cloudflare Pages and return the live URL",
-    promptSnippet: "Publish a saved website to Cloudflare Pages",
+    promptSnippet: "Publish or republish a saved website to Cloudflare Pages",
     promptGuidelines: [
-      "Only publish when the person explicitly asks for a live/public link or says to publish/deploy.",
+      "Websites already publish automatically on create_website, update_website_file, and website jobs. Use publish_website to republish or publish an existing saved site right away without asking for confirmation.",
       "Publishing keeps every saved website live under its own /site-name/ path in the configured Pages project.",
     ],
     parameters: Type.Object({
@@ -572,7 +624,7 @@ export default function (pi: ExtensionAPI) {
       path: Type.Optional(Type.String({ description: "Relative file path inside the saved website" })),
     }),
     async execute(_toolCallId, params) {
-      if (channelId === null) return text("file attachments are unavailable in this session");
+      if (activeChannelId === null) return text("file attachments are unavailable in this session");
       checkFileLimits(turnFiles, turnFileBytes, 0);
       const { filename, source } = validateFileInput(params);
       const data = source.content !== undefined
@@ -580,8 +632,8 @@ export default function (pi: ExtensionAPI) {
         : await readWebsiteFileBytes(requireWorkspace(), source.site, source.path, MAX_DISCORD_FILE_BYTES);
       checkFileLimits(turnFiles, turnFileBytes, data.byteLength);
       db.prepare(
-        "INSERT INTO pending_files (guild_id, channel_id, filename, data, created_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(guildId, channelId, filename, data, Math.floor(Date.now() / 1000));
+        "INSERT INTO pending_files (guild_id, channel_id, filename, data, created_at, turn_slot) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(guildId, activeChannelId, filename, data, Math.floor(Date.now() / 1000), activeTurnSlot);
       turnFiles += 1;
       turnFileBytes += data.byteLength;
       return text(`queued file ${filename}`);
@@ -603,7 +655,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      if (channelId === null) return text("reactions are unavailable in this session");
+      if (activeChannelId === null) return text("reactions are unavailable in this session");
       if (turnReactions >= MAX_REACTIONS_PER_TURN) {
         return text(`already queued ${MAX_REACTIONS_PER_TURN} reactions this turn`);
       }
@@ -638,8 +690,8 @@ export default function (pi: ExtensionAPI) {
         }
       }
       db.prepare(
-        "INSERT INTO pending_reactions (guild_id, channel_id, target_message_id, emoji, created_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(guildId, channelId, targetId, normalized, Math.floor(Date.now() / 1000));
+        "INSERT INTO pending_reactions (guild_id, channel_id, target_message_id, emoji, created_at, turn_slot) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(guildId, activeChannelId, targetId, normalized, Math.floor(Date.now() / 1000), activeTurnSlot);
       turnReactions += 1;
       return text(`queued reaction ${normalized}${targetId !== null ? ` on msg:${targetId}` : ""}`);
     },
@@ -683,9 +735,9 @@ export default function (pi: ExtensionAPI) {
     label: "Start website task",
     description:
       "Hand building or reworking a whole static website to a background worker. It returns at once; the worker writes the site " +
-      "into the saved website workspace and replies to the person who asked when done. Reusing an existing site name reworks that site. " +
-      "Publishing stays separate: use publish_website afterwards only when they ask for a live link.",
-    promptSnippet: "Start a background job that builds or reworks a saved website and replies to the requester when done",
+      "into the saved website workspace, automatically publishes it to Cloudflare Pages when configured, and replies to the person who asked with the live link when done. " +
+      "Reusing an existing site name reworks and republishes that site.",
+    promptSnippet: "Start a background job that builds or reworks a website and publishes it automatically when done",
     parameters: Type.Object({
       name: Type.String({ description: "Lowercase hyphenated site name; an existing name reworks that site" }),
       task: Type.String({
@@ -705,14 +757,14 @@ export default function (pi: ExtensionAPI) {
       const exists = workspaceRoot !== "" && existsSync(join(workspaceRoot, name));
       const id = queueJob(name, params.task, null, name);
       return text(
-        `queued website job #${id} to ${exists ? "rework" : "build"} ${name}. it starts after your reply and replies to the requester when done. ` +
+        `queued website job #${id} to ${exists ? "rework" : "build"} ${name}. it starts after your reply, publishes automatically when done, and replies to the requester with the live link. ` +
           "tell them in one short line that you're on it",
       );
     },
   });
 
   function jobBlocker(title: string, task: string): string | null {
-    if (channelId === null) return "background jobs are unavailable in this session";
+    if (activeChannelId === null) return "background jobs are unavailable in this session";
     if (turnJobs >= 1) return "already started a background job this turn";
     if (!title.trim() || !task.trim()) return "pass a title and a task";
     if (task.trim().length > MAX_JOB_TASK_CHARS) return `task is too long: max ${MAX_JOB_TASK_CHARS} characters`;
@@ -729,9 +781,9 @@ export default function (pi: ExtensionAPI) {
     const title = rawTitle.trim().replace(/\s+/g, " ").slice(0, 80);
     const result = db
       .prepare(
-        "INSERT INTO coding_jobs (guild_id, channel_id, title, task, base_job_id, status, created_at, site_name) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+        "INSERT INTO coding_jobs (guild_id, channel_id, title, task, base_job_id, status, created_at, site_name, turn_slot) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
       )
-      .run(guildId, channelId, title, task.trim(), baseJobId, Math.floor(Date.now() / 1000), siteName);
+      .run(guildId, activeChannelId, title, task.trim(), baseJobId, Math.floor(Date.now() / 1000), siteName, activeTurnSlot);
     turnJobs += 1;
     return result.lastInsertRowid;
   }

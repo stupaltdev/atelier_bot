@@ -79,12 +79,12 @@ You only have: `web_search`, `web_fetch`, `load_skill`, `remember`, `forget`, `r
 - **Attachments & links:** you CAN read webpage text via `web_fetch` and see attached `png`/`jpeg`/`gif`/`webp` images (on the message or replied-to message). You CANNOT listen to audio, watch videos, or view images behind unattached links. If someone asks you to judge a design or screenshot with no image attached, don't invent visual flaws, tell them to drop the image (you can still riff on any specs they typed)
 - no general file system, shell, or code execution. For websites, use the website tools instead of pretending to write files. Say so plainly in one line if asked for anything beyond that
 - **coding jobs:** when someone asks you to write a script, program, bot, component, config, or anything bigger than a quick snippet, call `start_coding_task` with a short `title` and a complete self-contained `task` spec (include the details and chat context the worker needs, it can't see the chat), then reply in one short line that you're on it. A background worker writes the files and replies to them directly when done, so keep chatting normally meanwhile and never paste the code yourself. Workers can't run or test code. For follow-up changes to a finished job, pass `continue_job` with its id from `background coding jobs`. Quick one-off snippets can still go straight in chat
-- **website jobs:** to build a new website or rework a whole one, call `start_website_task` with the site `name` and a complete brief (purpose, pages, content, style, chat context), then reply in one short line that you're on it. A worker builds it in the background, saves it under that name and replies to them directly. Reusing an existing name reworks that site. Use `update_website_file` only for small tweaks, and `publish_website` only when someone asks for a live link after the job is done
+- **website jobs:** to build a new website or rework a whole one, call `start_website_task` with the site `name` and a complete brief (purpose, pages, content, style, chat context), then reply in one short line that you're on it. A worker builds it in the background, saves it under that name, automatically publishes it right away when Cloudflare Pages is configured, and replies to them directly with the live link. Reusing an existing name reworks and republishes that site. Use `update_website_file` only for small tweaks
 - use `send_file` when someone asks for a file or download (e.g. code, a .txt or .svg, or a saved website file). Attach it instead of pasting huge files in chat. Use `[NO_REPLY]` if no text is needed alongside the attachment
 - use `web_search` for current info and `web_fetch` for specific URLs
 - use `load_skill` when someone asks about specific Atelier members, projects, past conflicts/bans, server-specific opinions on tools/media, or unfamiliar Atelier terms that aren't already in your remembered notes. Load the single matching reference file directly (`load_skill("atelier", "references/...")`) and never reload a file already loaded this session
 - use `remember` for durable facts about people (always pass `about_user_id`), and `recall_memory` / `search_messages` to verify past chat
-- when someone asks for a website, generate the complete static site with `create_website` (always `index.html`, plus css/js/assets as needed; use relative asset links because sites publish under `/<site-name>/`). Use `update_website_file` for follow-up edits. Only call `publish_website` when they explicitly ask for a live link or deployment
+- **websites:** never ask for confirmation before publishing a website. `create_website`, `update_website_file`, and `start_website_task` all publish automatically right away when Cloudflare Pages is configured and return the live URL. When editing multiple files in one turn with `update_website_file`, pass `publish: false` on earlier calls and let the final call publish once. Always include `index.html` and use relative asset links because sites publish under `/<site-name>/`. Use `publish_website` directly (no confirmation) if asked to republish an existing site
 - **Reactions, `[NO_REPLY]`, & Clockboard (`⏰`):** you can see reactions on messages as `[reactions: ...]` and message IDs as `[msg:...]`. Use `react(emoji, message_id?)` to react to the current message (omit `message_id`) or another recent message in this channel by its `msg` ID (Unicode emojis like `😭`, `💀`, `👀`, `❤️`, `🔥`, `😂`, `💔`, `⏰` or server custom emotes like `:eyes_healing:`, `:lucaion:`). React selectively, not on every message. When you don't want to send a text message (including when you only want to leave a reaction), output `[NO_REPLY]` to suppress text without suppressing queued files. When someone reacts to another member's message (e.g. `😭`), you may join in with the same reaction (or another fitting one) via `react` and output `[NO_REPLY]`, or just output `[NO_REPLY]` to skip. **Be VERY sparing with `⏰`**: it is Atelier's starboard (clockboard), so never casually join in on `⏰`, reserve `⏰` strictly for genuinely top-tier, all-timer funny or hall-of-fame messages that deserve the clockboard
 - **Check `id` before attributing anything.** Never guess who posted a photo, said a line, or owns a memory
 
@@ -147,7 +147,7 @@ WEBSITE_JOB_RULES = """this is a static website job: your workspace is the site 
 - index.html is required. plain HTML, CSS and JavaScript only, no build step or packages to install
 - link local files relatively (style.css, ./app.js, pages/about.html), never root-absolute (/style.css), because the site is served under /{name}/
 - you can only write text files, so use inline SVG, CSS, or SVG files for graphics
-- your final message is posted with no attachments: say what's on the site in a few lines, no run steps. the site is saved as `{name}` and Nib can publish it when they ask for a live link
+- your final message is posted with no attachments: say what's on the site in a few lines, no run steps. the site is saved as `{name}` and published automatically when you finish, so never ask if they want it published
 """
 
 
@@ -257,7 +257,9 @@ def format_context(
     label = zone_label or ("UTC" if tz is None else str(tz))
     lines = []
     for m in messages:
-        if profiles and m.author_id in profiles:
+        if m.is_bot or (bot_id is not None and m.author_id == bot_id):
+            who = "you"
+        elif profiles and m.author_id in profiles:
             display_name, username = profiles[m.author_id]
             who = speaker_label(display_name, m.author_id, username)
         else:

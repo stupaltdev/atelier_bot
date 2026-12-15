@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { blake3 } from "@noble/hashes/blake3.js";
 
@@ -7,6 +7,10 @@ export const SITE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,38}$/;
 export const MAX_SITE_FILES = 200;
 export const MAX_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+const PUBLISH_LOCK_FILE = ".publish.lock";
+const PUBLISH_LOCK_STALE_MS = 120_000;
+const PUBLISH_LOCK_WAIT_MS = 90_000;
+const PUBLISH_LOCK_POLL_MS = 50;
 
 export interface SiteFileInput {
   path: string;
@@ -290,91 +294,163 @@ async function ensureCustomDomain(config: PublishConfig): Promise<string | undef
   }
 }
 
+export function isPublishConfigured(config: PublishConfig): boolean {
+  return Boolean(config.accountId && config.apiToken && config.projectName);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+async function isStaleLock(lockPath: string): Promise<boolean> {
+  try {
+    const info = await stat(lockPath);
+    if (Date.now() - info.mtimeMs > PUBLISH_LOCK_STALE_MS) return true;
+    const raw = await readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) return true;
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+async function withPublishLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
+  const root = resolve(workspaceRoot);
+  await mkdir(root, { recursive: true });
+  const lockPath = join(root, PUBLISH_LOCK_FILE);
+  const deadline = Date.now() + PUBLISH_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }), "utf8");
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      if (await isStaleLock(lockPath)) {
+        await unlink(lockPath).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("timed out waiting for another website publish to finish");
+      }
+      await new Promise((r) => setTimeout(r, PUBLISH_LOCK_POLL_MS));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await unlink(lockPath).catch(() => {});
+  }
+}
+
 export async function publishWebsites(
   workspaceRoot: string,
   config: PublishConfig,
   requestedSite?: string,
 ): Promise<PublishResult> {
-  if (!config.accountId || !config.apiToken || !config.projectName) {
+  if (!isPublishConfigured(config)) {
     throw new Error("Cloudflare Pages is not configured");
   }
   if (!/^[a-z0-9][a-z0-9-]*$/.test(config.projectName)) throw new Error(`invalid Pages project name: ${config.projectName}`);
-  const sites = await listWebsites(workspaceRoot);
-  if (!sites.length) throw new Error("there are no websites to publish");
-  if (requestedSite && !sites.some((site) => site.name === requestedSite)) {
-    throw new Error(`no site named ${requestedSite}`);
-  }
 
-  const combined: { path: string; data: Buffer }[] = [];
-  for (const site of sites) {
-    const files = await collectFiles(join(resolve(workspaceRoot), site.name));
-    for (const file of files) {
-      combined.push({ path: `${site.name}/${file.rel}`, data: await readFile(file.abs) });
+  return withPublishLock(workspaceRoot, async () => {
+    const sites = await listWebsites(workspaceRoot);
+    if (!sites.length) throw new Error("there are no websites to publish");
+    if (requestedSite && !sites.some((site) => site.name === requestedSite)) {
+      throw new Error(`no site named ${requestedSite}`);
     }
-  }
-  combined.push({ path: "index.html", data: rootIndex(sites.map((site) => site.name)) });
-  if (combined.length > 20000) throw new Error("too many files for one Cloudflare Pages deployment");
 
-  const assets = combined.map((file) => ({
-    ...file,
-    hash: assetHash(file.data, extname(file.path).slice(1)),
-  }));
-  const project = await ensureProject(config);
-  const tokenResult = await cfFetch<{ jwt?: string }>(
-    config,
-    `/accounts/${config.accountId}/pages/projects/${encodeURIComponent(config.projectName)}/upload-token`,
-  );
-  const jwt = tokenResult?.jwt;
-  if (!jwt) throw new Error("Cloudflare did not return a Pages upload token");
-
-  const hashes = assets.map((asset) => asset.hash);
-  const missing = (await cfJwtFetch<string[]>(jwt, "/pages/assets/check-missing", { hashes })) ?? hashes;
-  const missingSet = new Set(missing);
-  const uploads = assets.filter((asset) => missingSet.has(asset.hash)).sort((a, b) => b.data.byteLength - a.data.byteLength);
-  const buckets: typeof uploads[] = [[]];
-  let size = 0;
-  for (const asset of uploads) {
-    let bucket = buckets[buckets.length - 1];
-    if (size + asset.data.byteLength > 40 * 1024 * 1024 || bucket.length >= 100) {
-      bucket = [];
-      buckets.push(bucket);
-      size = 0;
-    }
-    bucket.push(asset);
-    size += asset.data.byteLength;
-  }
-  for (const bucket of buckets.filter((items) => items.length)) {
-    await cfJwtFetch(
-      jwt,
-      "/pages/assets/upload",
-      bucket.map((asset) => ({
-        key: asset.hash,
-        value: asset.data.toString("base64"),
-        metadata: { contentType: contentType(asset.path) },
-        base64: true,
-      })),
+    const root = resolve(workspaceRoot);
+    const perSite = await Promise.all(
+      sites.map(async (site) => {
+        const files = await collectFiles(join(root, site.name));
+        return Promise.all(
+          files.map(async (file) => ({ path: `${site.name}/${file.rel}`, data: await readFile(file.abs) })),
+        );
+      }),
     );
-  }
-  await cfJwtFetch(jwt, "/pages/assets/upsert-hashes", { hashes });
+    const combined: { path: string; data: Buffer }[] = perSite.flat();
+    combined.push({ path: "index.html", data: rootIndex(sites.map((site) => site.name)) });
+    if (combined.length > 20000) throw new Error("too many files for one Cloudflare Pages deployment");
 
-  const manifest = Object.fromEntries(assets.map((asset) => [`/${asset.path}`, asset.hash]));
-  const form = new FormData();
-  form.append("manifest", JSON.stringify(manifest));
-  form.append("commit_message", `Publish Atelier site ${requestedSite ?? sites[0].name}`);
-  const deployment = await cfFetch<{ url?: string; id?: string }>(
-    config,
-    `/accounts/${config.accountId}/pages/projects/${encodeURIComponent(config.projectName)}/deployments`,
-    { method: "POST", body: form },
-  );
+    const assets = combined.map((file) => ({
+      ...file,
+      hash: assetHash(file.data, extname(file.path).slice(1)),
+    }));
+    const project = await ensureProject(config);
+    const [tokenResult, domainStatus] = await Promise.all([
+      cfFetch<{ jwt?: string }>(
+        config,
+        `/accounts/${config.accountId}/pages/projects/${encodeURIComponent(config.projectName)}/upload-token`,
+      ),
+      ensureCustomDomain(config),
+    ]);
+    const jwt = tokenResult?.jwt;
+    if (!jwt) throw new Error("Cloudflare did not return a Pages upload token");
 
-  const domainStatus = await ensureCustomDomain(config);
-  const host = config.customDomain ?? project.subdomain ?? `${config.projectName}.pages.dev`;
-  const siteName = requestedSite ?? sites[0].name;
-  return {
-    files: assets.length,
-    sites: sites.map((site) => site.name),
-    url: `https://${host.replace(/^https?:\/\//, "").replace(/\/+$/, "")}/${siteName}/`,
-    deploymentUrl: deployment?.url,
-    customDomainStatus: domainStatus,
-  };
+    const hashes = assets.map((asset) => asset.hash);
+    const missing = (await cfJwtFetch<string[]>(jwt, "/pages/assets/check-missing", { hashes })) ?? hashes;
+    const missingSet = new Set(missing);
+    const uploads = assets.filter((asset) => missingSet.has(asset.hash)).sort((a, b) => b.data.byteLength - a.data.byteLength);
+    const buckets: typeof uploads[] = [[]];
+    let size = 0;
+    for (const asset of uploads) {
+      let bucket = buckets[buckets.length - 1];
+      if (size + asset.data.byteLength > 40 * 1024 * 1024 || bucket.length >= 100) {
+        bucket = [];
+        buckets.push(bucket);
+        size = 0;
+      }
+      bucket.push(asset);
+      size += asset.data.byteLength;
+    }
+    await Promise.all(
+      buckets
+        .filter((items) => items.length)
+        .map((bucket) =>
+          cfJwtFetch(
+            jwt,
+            "/pages/assets/upload",
+            bucket.map((asset) => ({
+              key: asset.hash,
+              value: asset.data.toString("base64"),
+              metadata: { contentType: contentType(asset.path) },
+              base64: true,
+            })),
+          ),
+        ),
+    );
+    await cfJwtFetch(jwt, "/pages/assets/upsert-hashes", { hashes });
+
+    const manifest = Object.fromEntries(assets.map((asset) => [`/${asset.path}`, asset.hash]));
+    const form = new FormData();
+    form.append("manifest", JSON.stringify(manifest));
+    form.append("commit_message", `Publish Atelier site ${requestedSite ?? sites[0].name}`);
+    const deployment = await cfFetch<{ url?: string; id?: string }>(
+      config,
+      `/accounts/${config.accountId}/pages/projects/${encodeURIComponent(config.projectName)}/deployments`,
+      { method: "POST", body: form },
+    );
+
+    const host = config.customDomain ?? project.subdomain ?? `${config.projectName}.pages.dev`;
+    const siteName = requestedSite ?? sites[0].name;
+    return {
+      files: assets.length,
+      sites: sites.map((site) => site.name),
+      url: `https://${host.replace(/^https?:\/\//, "").replace(/\/+$/, "")}/${siteName}/`,
+      deploymentUrl: deployment?.url,
+      customDomainStatus: domainStatus,
+    };
+  });
 }

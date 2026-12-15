@@ -69,18 +69,20 @@ CREATE TABLE IF NOT EXISTS pending_reactions (
   channel_id INTEGER NOT NULL,
   target_message_id INTEGER,
   emoji TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  turn_slot TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS pending_reactions_channel ON pending_reactions(channel_id, id);
+CREATE INDEX IF NOT EXISTS pending_reactions_channel ON pending_reactions(channel_id, turn_slot, id);
 CREATE TABLE IF NOT EXISTS pending_files (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id INTEGER NOT NULL,
   channel_id INTEGER NOT NULL,
   filename TEXT NOT NULL,
   data BLOB NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  turn_slot TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS pending_files_channel ON pending_files(channel_id, id);
+CREATE INDEX IF NOT EXISTS pending_files_channel ON pending_files(channel_id, turn_slot, id);
 CREATE TABLE IF NOT EXISTS guild_emojis (
   guild_id INTEGER NOT NULL,
   emoji_id INTEGER NOT NULL,
@@ -112,9 +114,10 @@ CREATE TABLE IF NOT EXISTS coding_jobs (
   created_at INTEGER NOT NULL,
   started_at INTEGER,
   finished_at INTEGER,
-  site_name TEXT
+  site_name TEXT,
+  turn_slot TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS coding_jobs_status ON coding_jobs(status, channel_id);
+CREATE INDEX IF NOT EXISTS coding_jobs_status ON coding_jobs(status, channel_id, turn_slot);
 CREATE TABLE IF NOT EXISTS agent_admins (
   user_id INTEGER PRIMARY KEY,
   added_by INTEGER NOT NULL,
@@ -177,7 +180,7 @@ class PendingReaction:
 
 
 # Keep in sync with MAX_ACTIVE_JOBS in atelier_agent/pi/atelier-tools.ts.
-MAX_ACTIVE_JOBS = 2
+MAX_ACTIVE_JOBS = 5
 _JOB_COLUMNS = (
     "id, guild_id, channel_id, title, task, base_job_id, status, requester_id, trigger_message_id, summary,"
     " created_at, started_at, finished_at, site_name"
@@ -214,20 +217,38 @@ class Store:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._lock = threading.Lock()
+        self._settings_cache: dict[str, str | None] = {}
+        self._opt_cache: dict[int, str | None] = {}
+        self._summon_cache: dict[int, tuple[str, ...]] = {}
+        self._profile_cache: dict[int, tuple[str, str]] = {}
+        self._tz_cache: dict[int, str | None] = {}
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("PRAGMA temp_store=MEMORY")
+            self._db.execute("PRAGMA cache_size=-16000")
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
-            columns = {row[1] for row in self._db.execute("PRAGMA table_info(coding_jobs)")}
-            if columns and "site_name" not in columns:
-                self._db.execute("ALTER TABLE coding_jobs ADD COLUMN site_name TEXT")
+            for table, col, ddl in (
+                ("coding_jobs", "site_name", "TEXT"),
+                ("coding_jobs", "turn_slot", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_reactions", "turn_slot", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_files", "turn_slot", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
+                if columns and col not in columns:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
             self._db.executescript(SCHEMA + FTS_TRIGGERS)
             self._db.commit()
 
     def opt_status(self, user_id: int) -> str | None:
         with self._lock:
+            if user_id in self._opt_cache:
+                return self._opt_cache[user_id]
             row = self._db.execute("SELECT status FROM users WHERE user_id=?", (user_id,)).fetchone()
-        return row[0] if row else None
+            status = row[0] if row else None
+            self._opt_cache[user_id] = status
+            return status
 
     def set_opt(self, user_id: int, status: str) -> None:
         if status not in ("in", "out"):
@@ -237,6 +258,7 @@ class Store:
                 "INSERT OR REPLACE INTO users(user_id, status, updated_at) VALUES (?, ?, ?)",
                 (user_id, status, int(time.time())),
             )
+            self._opt_cache[user_id] = status
             if status == "out":
                 self._db.execute(
                     "DELETE FROM message_reactions WHERE user_id=? OR message_id IN (SELECT id FROM messages WHERE author_id=?)",
@@ -248,6 +270,9 @@ class Store:
                 self._db.execute("DELETE FROM user_profiles WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_summon_words WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM coding_jobs WHERE requester_id=?", (user_id,))
+                self._tz_cache.pop(user_id, None)
+                self._profile_cache.pop(user_id, None)
+                self._summon_cache.pop(user_id, None)
 
     def add_message(self, m: StoredMessage) -> None:
         with self._lock, self._db:
@@ -294,6 +319,32 @@ class Store:
             ).fetchall()
         return [StoredMessage(*r[:8], bool(r[8])) for r in reversed(rows)]
 
+    def recent_messages(self, channel_id: int, before_id: int | None, limit: int) -> list[StoredMessage]:
+        with self._lock:
+            if before_id is None:
+                rows = self._db.execute(
+                    "SELECT id, guild_id, channel_id, channel_name, author_id, author_name, content,"
+                    " created_at, is_bot FROM messages WHERE channel_id=?"
+                    " ORDER BY id DESC LIMIT ?",
+                    (channel_id, limit),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT id, guild_id, channel_id, channel_name, author_id, author_name, content,"
+                    " created_at, is_bot FROM messages WHERE channel_id=? AND id<?"
+                    " ORDER BY id DESC LIMIT ?",
+                    (channel_id, before_id, limit),
+                ).fetchall()
+        return [StoredMessage(*r[:8], bool(r[8])) for r in reversed(rows)]
+
+    def last_active_channel_id(self, guild_id: int) -> int | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT channel_id FROM messages WHERE guild_id=? ORDER BY id DESC LIMIT 1",
+                (guild_id,),
+            ).fetchone()
+        return int(row[0]) if row else None
+
     def last_seen(self, channel_id: int) -> int:
         with self._lock:
             row = self._db.execute(
@@ -311,34 +362,57 @@ class Store:
             )
 
     def upsert_profile(self, user_id: int, display_name: str, username: str) -> None:
-        with self._lock, self._db:
-            self._db.execute(
-                "INSERT INTO user_profiles(user_id, display_name, username, updated_at)"
-                " VALUES (?, ?, ?, ?)"
-                " ON CONFLICT(user_id) DO UPDATE SET"
-                " display_name=excluded.display_name, username=excluded.username, updated_at=excluded.updated_at",
-                (user_id, display_name, username, int(time.time())),
-            )
+        profile = (display_name, username)
+        with self._lock:
+            if self._profile_cache.get(user_id) == profile:
+                return
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO user_profiles(user_id, display_name, username, updated_at)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(user_id) DO UPDATE SET"
+                    " display_name=excluded.display_name, username=excluded.username, updated_at=excluded.updated_at",
+                    (user_id, display_name, username, int(time.time())),
+                )
+            self._profile_cache[user_id] = profile
 
     def get_profiles(self, user_ids: Iterable[int]) -> dict[int, tuple[str, str]]:
         ids = list(dict.fromkeys(user_ids))
         if not ids:
             return {}
-        placeholders = ",".join("?" for _ in ids)
+        result: dict[int, tuple[str, str]] = {}
+        missing: list[int] = []
         with self._lock:
-            rows = self._db.execute(
-                f"SELECT user_id, display_name, username FROM user_profiles WHERE user_id IN ({placeholders})",
-                ids,
-            ).fetchall()
-        return {row[0]: (row[1], row[2]) for row in rows}
+            for uid in ids:
+                cached = self._profile_cache.get(uid)
+                if cached is not None:
+                    result[uid] = cached
+                else:
+                    missing.append(uid)
+            if missing:
+                placeholders = ",".join("?" for _ in missing)
+                rows = self._db.execute(
+                    f"SELECT user_id, display_name, username FROM user_profiles WHERE user_id IN ({placeholders})",
+                    missing,
+                ).fetchall()
+                for uid, display_name, username in rows:
+                    profile = (display_name, username)
+                    self._profile_cache[uid] = profile
+                    result[uid] = profile
+        return result
 
     def get_summon_words(self, user_id: int) -> list[str]:
         with self._lock:
+            cached = self._summon_cache.get(user_id)
+            if cached is not None:
+                return list(cached)
             rows = self._db.execute(
                 "SELECT word FROM user_summon_words WHERE user_id=? ORDER BY word",
                 (user_id,),
             ).fetchall()
-        return [row[0] for row in rows]
+            words = tuple(row[0] for row in rows)
+            self._summon_cache[user_id] = words
+            return list(words)
 
     def add_summon_word(self, user_id: int, word: str) -> bool:
         with self._lock, self._db:
@@ -346,6 +420,7 @@ class Store:
                 "INSERT OR IGNORE INTO user_summon_words(user_id, word, created_at) VALUES (?, ?, ?)",
                 (user_id, word, int(time.time())),
             )
+            self._summon_cache.pop(user_id, None)
         return cur.rowcount > 0
 
     def remove_summon_word(self, user_id: int, word: str) -> bool:
@@ -354,6 +429,7 @@ class Store:
                 "DELETE FROM user_summon_words WHERE user_id=? AND word=?",
                 (user_id, word),
             )
+            self._summon_cache.pop(user_id, None)
         return cur.rowcount > 0
 
     def clear_summon_words(self, user_id: int) -> int:
@@ -362,6 +438,7 @@ class Store:
                 "DELETE FROM user_summon_words WHERE user_id=?",
                 (user_id,),
             )
+            self._summon_cache.pop(user_id, None)
         return cur.rowcount
 
     def is_admin(self, user_id: int) -> bool:
@@ -516,44 +593,58 @@ class Store:
                 ).fetchone()
         return int(row[0]) if row else 0
 
-    def pop_pending_reactions(self, channel_id: int) -> list[PendingReaction]:
+    def pop_pending_reactions(self, channel_id: int, turn_slot: str = "") -> list[PendingReaction]:
         with self._lock, self._db:
             rows = self._db.execute(
                 "SELECT id, channel_id, target_message_id, emoji FROM pending_reactions"
-                " WHERE channel_id=? ORDER BY id",
-                (channel_id,),
+                " WHERE channel_id=? AND turn_slot=? ORDER BY id",
+                (channel_id, turn_slot),
             ).fetchall()
             if rows:
-                self._db.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+                self._db.execute(
+                    "DELETE FROM pending_reactions WHERE channel_id=? AND turn_slot=?",
+                    (channel_id, turn_slot),
+                )
         return [PendingReaction(*row) for row in rows]
 
-    def clear_pending_reactions(self, channel_id: int) -> None:
+    def clear_pending_reactions(self, channel_id: int, turn_slot: str = "") -> None:
         with self._lock, self._db:
-            self._db.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
+            self._db.execute(
+                "DELETE FROM pending_reactions WHERE channel_id=? AND turn_slot=?",
+                (channel_id, turn_slot),
+            )
 
-    def pop_pending_files(self, channel_id: int) -> list[PendingFile]:
+    def pop_pending_files(self, channel_id: int, turn_slot: str = "") -> list[PendingFile]:
         with self._lock, self._db:
             rows = self._db.execute(
-                "DELETE FROM pending_files WHERE channel_id=? RETURNING id, filename, data",
-                (channel_id,),
+                "DELETE FROM pending_files WHERE channel_id=? AND turn_slot=? RETURNING id, filename, data",
+                (channel_id, turn_slot),
             ).fetchall()
         return [PendingFile(filename, data) for _, filename, data in sorted(rows)]
 
-    def clear_pending_files(self, channel_id: int) -> None:
+    def clear_pending_files(self, channel_id: int, turn_slot: str = "") -> None:
         with self._lock, self._db:
-            self._db.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
+            self._db.execute(
+                "DELETE FROM pending_files WHERE channel_id=? AND turn_slot=?",
+                (channel_id, turn_slot),
+            )
 
-    def clear_pending_jobs(self, channel_id: int) -> None:
+    def clear_pending_jobs(self, channel_id: int, turn_slot: str = "") -> None:
         with self._lock, self._db:
-            self._db.execute("DELETE FROM coding_jobs WHERE channel_id=? AND status='pending'", (channel_id,))
+            self._db.execute(
+                "DELETE FROM coding_jobs WHERE channel_id=? AND turn_slot=? AND status='pending'",
+                (channel_id, turn_slot),
+            )
 
-    def claim_pending_jobs(self, channel_id: int, requester_id: int, trigger_message_id: int) -> list[CodingJob]:
+    def claim_pending_jobs(
+        self, channel_id: int, requester_id: int, trigger_message_id: int, turn_slot: str = ""
+    ) -> list[CodingJob]:
         """Jobs the agent queued this turn start running on behalf of the member who triggered it."""
         with self._lock, self._db:
             rows = self._db.execute(
                 "UPDATE coding_jobs SET status='running', requester_id=?, trigger_message_id=?, started_at=?"
-                f" WHERE channel_id=? AND status='pending' RETURNING {_JOB_COLUMNS}",
-                (requester_id, trigger_message_id, int(time.time()), channel_id),
+                f" WHERE channel_id=? AND turn_slot=? AND status='pending' RETURNING {_JOB_COLUMNS}",
+                (requester_id, trigger_message_id, int(time.time()), channel_id, turn_slot),
             ).fetchall()
         return [CodingJob(*row) for row in sorted(rows)]
 
@@ -599,8 +690,12 @@ class Store:
 
     def get_setting(self, key: str) -> str | None:
         with self._lock:
+            if key in self._settings_cache:
+                return self._settings_cache[key]
             row = self._db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return row[0] if row else None
+            val = row[0] if row else None
+            self._settings_cache[key] = val
+            return val
 
     def set_setting(self, key: str, value: str | None) -> None:
         with self._lock, self._db:
@@ -610,13 +705,18 @@ class Store:
                 self._db.execute(
                     "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value)
                 )
+            self._settings_cache[key] = value
 
     def get_timezone(self, user_id: int) -> str | None:
         with self._lock:
+            if user_id in self._tz_cache:
+                return self._tz_cache[user_id]
             row = self._db.execute(
                 "SELECT timezone FROM user_timezones WHERE user_id=?", (user_id,)
             ).fetchone()
-        return row[0] if row else None
+            tz = row[0] if row else None
+            self._tz_cache[user_id] = tz
+            return tz
 
     def set_timezone(self, user_id: int, timezone: str | None) -> None:
         with self._lock, self._db:
@@ -627,6 +727,7 @@ class Store:
                     "INSERT OR REPLACE INTO user_timezones(user_id, timezone, updated_at) VALUES (?, ?, ?)",
                     (user_id, timezone, int(time.time())),
                 )
+            self._tz_cache[user_id] = timezone
 
     def export_jsonl(self, guild_id: int) -> bytes:
         with self._lock:
