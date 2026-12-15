@@ -48,7 +48,9 @@ REACTION_ENGAGED_CAP = 500
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_JOB_NOTES = 5
+MAX_USER_MENTIONS = 10
 _NO_REPLY_RE = re.compile(re.escape(NO_REPLY_TOKEN), re.IGNORECASE)
+_USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
 _STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
     users=False, roles=False, everyone=False, replied_user=True
@@ -200,6 +202,36 @@ async def _is_admin(user) -> bool:
 
 def _discord_name(user) -> str:
     return getattr(user, "global_name", None) or user.name
+
+
+def _extract_user_mention_ids(text: str, limit: int = MAX_USER_MENTIONS) -> list[int]:
+    """Unique user IDs from Discord mention syntax (<@id> / <@!id>), in order."""
+    ids: list[int] = []
+    for match in _USER_MENTION_RE.finditer(text or ""):
+        user_id = int(match.group(1))
+        if user_id in ids:
+            continue
+        ids.append(user_id)
+        if len(ids) >= limit:
+            break
+    return ids
+
+
+def _reply_allowed_mentions(text: str, guild, bot_id: int | None = None) -> discord.AllowedMentions:
+    """Allow pings only for real human guild members who haven't opted out; roles/@everyone stay blocked."""
+    targets = []
+    for user_id in _extract_user_mention_ids(text):
+        if bot_id is not None and user_id == bot_id:
+            continue
+        if store is not None and store.opt_status(user_id) == "out":
+            continue
+        member = guild.get_member(user_id) if guild is not None else None
+        if member is None or getattr(member, "bot", False):
+            continue
+        targets.append(discord.Object(id=user_id))
+    if not targets:
+        return NO_MENTIONS
+    return discord.AllowedMentions(users=targets, roles=False, everyone=False, replied_user=True)
 
 
 def _clean_text(text: str, message: discord.Message) -> str:
@@ -446,15 +478,16 @@ async def _run_turn(
         chunks = chunks[:MAX_REPLY_CHUNKS]
         suffix = "\n[truncated]"
         chunks[-1] = chunks[-1][: 2000 - len(suffix)].rstrip() + suffix
+    allowed_mentions = _reply_allowed_mentions(answer, getattr(trigger, "guild", None), bot_id)
     for index, chunk in enumerate(chunks):
         if index == 0:
             if pending_files:
                 files = [discord.File(io.BytesIO(file.data), filename=file.filename) for file in pending_files]
-                await trigger.reply(chunk, files=files, allowed_mentions=NO_MENTIONS)
+                await trigger.reply(chunk, files=files, allowed_mentions=allowed_mentions)
             else:
-                await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
+                await trigger.reply(chunk, allowed_mentions=allowed_mentions)
         else:
-            await channel.send(chunk, allowed_mentions=NO_MENTIONS)
+            await channel.send(chunk, allowed_mentions=allowed_mentions)
 
 
 def _launch_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:

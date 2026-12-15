@@ -26,6 +26,8 @@ No general filesystem or shell access. It can read images, sees reactions and th
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
+- Pings in replies: Nib can ping multiple people in one reply (up to 10) by writing `<@id>` mention syntax using the ids shown in
+  member labels. Only human members of the server who haven't opted out can be pinged; `@everyone`, `@here` and role pings stay blocked.
 - `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.
 - First use opts a member in automatically. Opted-out members are not stored and cannot use the bot.
 
