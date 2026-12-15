@@ -1,2 +1,2 @@
 # Nib by Atelier
--# Formerly Atelier Bot
+Nib by Atelier is an AI bot that's smart
