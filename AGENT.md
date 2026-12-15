@@ -3,8 +3,8 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, and server memory (`remember`, `forget`, `recall_memory`, `search_messages`).
-No files, no shell. It can read images, sees reactions and the message being replied to, and can react to messages.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, and the website tools below.
+No general filesystem or shell access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
 
@@ -44,6 +44,27 @@ No files, no shell. It can read images, sees reactions and the message being rep
 Changing provider, model or keys stops every child process (including one mid-turn) so the next turn uses the new config.
 Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/agent/auth.json` (mode 0600).
 
+
+## Downloadable files
+
+Ask Nib for a download (for example, a code file, text file, SVG, or a file from a saved website).
+Nib uses `send_file` to attach it to its reply in the current channel, with or without reply text.
+It can attach up to 10 files per turn, with an 8 MiB limit per file and 8 MiB total.
+
+## Website publishing
+
+Nib can build static websites in channel with `create_website`, edit them with `update_website_file`, and publish them with `publish_website` when explicitly asked for a live link. Workspaces live in `<data_dir>/websites/<site-name>`; every publish bundles all saved sites into one Cloudflare Pages project so existing sites stay live at `/<site-name>/`.
+
+Configure publishing with `/agentadmin pages` (or the `.env` fallback keys in `.env.example`):
+
+- `CLOUDFLARE_ACCOUNT_ID` and a `CLOUDFLARE_API_TOKEN` with **Pages Write**
+- `ATELIER_PAGES_PROJECT` (default `atelier-nib-sites`), created automatically if missing
+- optional `ATELIER_PAGES_DOMAIN`, one custom subdomain such as `sites.example.com`
+
+The token stays server-side in the bot settings/environment and is redacted from child-process stderr. To use a domain whose DNS lives in another Cloudflare account, create a `CNAME` for the subdomain there pointing at `<project>.pages.dev`; the Pages account validates and serves it once `/agentadmin pages` saves the same hostname. A URL looks like `https://sites.example.com/my-site/`.
+
+Run the publisher tests with `cd atelier_agent/pi && npm test`.
+
 ## Skills
 
 Skills are folders with a `SKILL.md` (frontmatter `name:` matching the folder, and a one-line `description:`),
@@ -62,4 +83,4 @@ inside skill folders, nothing else on disk.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
-- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and suppresses sending any message when it outputs `[NO_REPLY]` on any turn (while still applying queued reactions).
+- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files.

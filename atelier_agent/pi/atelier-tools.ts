@@ -3,7 +3,18 @@ import { Type } from "typebox";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
+import {
+  listWebsites,
+  publishWebsites,
+  readWebsiteFile,
+  readWebsiteFileBytes,
+  updateSiteFile,
+  validateSiteName,
+  writeSiteFiles,
+  type PublishConfig,
+} from "./site-publisher.ts";
 
 const dbPath = process.env.ATELIER_DB;
 if (!dbPath) throw new Error("ATELIER_DB is not set");
@@ -23,8 +34,32 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL)",
 );
 db.exec(
+  "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)",
+);
+db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
 );
+
+const workspaceRoot = process.env.ATELIER_SITE_DIR ?? "";
+
+function requireWorkspace(): string {
+  if (!workspaceRoot) throw new Error("ATELIER_SITE_DIR is not set");
+  return workspaceRoot;
+}
+
+function pagesConfig(): PublishConfig {
+  return {
+    accountId: (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim(),
+    apiToken: (process.env.CLOUDFLARE_API_TOKEN ?? "").trim(),
+    projectName: (process.env.ATELIER_PAGES_PROJECT ?? "").trim(),
+    customDomain: (process.env.ATELIER_PAGES_DOMAIN ?? "").trim() || undefined,
+  };
+}
+
+function websiteToolError(error: unknown): never {
+  throw error instanceof Error ? error : new Error(String(error));
+}
+
 const MAX_REACTIONS_PER_TURN = 2;
 const UNICODE_SHORTCODES: Record<string, string> = {
   sob: "😭",
@@ -146,8 +181,12 @@ function truncate(value: string, cap: number): string {
 
 export default function (pi: ExtensionAPI) {
   let turnReactions = 0;
+  let turnFiles = 0;
+  let turnFileBytes = 0;
   pi.on("agent_start", () => {
     turnReactions = 0;
+    turnFiles = 0;
+    turnFileBytes = 0;
   });
 
   pi.registerTool({
@@ -381,6 +420,146 @@ export default function (pi: ExtensionAPI) {
         })
         .join("\n");
       return text(truncate(out, 6000));
+    },
+  });
+
+  pi.registerTool({
+    name: "create_website",
+    label: "Create website",
+    description: "Create a static website workspace from HTML, CSS, JavaScript, and asset files",
+    promptSnippet: "Create a static website from complete file contents",
+    promptGuidelines: [
+      "Use create_website when someone asks you to make a website. Generate polished complete files yourself, always including index.html, then use publish_website only when they ask to publish or want a live link.",
+      "Use lowercase paths. For images or other binary assets, pass base64 content and encoding base64; otherwise omit encoding.",
+      "Link local assets relatively (style.css or ./app.js), never root-absolute (/style.css), because each site publishes under its own /<site-name>/ path.",
+      "If asked to remake an existing site, pass overwrite:true. Otherwise choose a fresh lowercase hyphenated name.",
+    ],
+    parameters: Type.Object({
+      name: Type.String({ description: "Lowercase hyphenated site name used in the published path" }),
+      overwrite: Type.Optional(Type.Boolean({ description: "Replace an existing site with this name", default: false })),
+      files: Type.Array(
+        Type.Object({
+          path: Type.String({ description: "Relative file path such as index.html, style.css, or assets/logo.svg" }),
+          content: Type.String({ description: "Complete file contents" }),
+          encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")], { default: "utf8" })),
+        }),
+        { minItems: 1, maxItems: 200 },
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      try {
+        const result = await writeSiteFiles(requireWorkspace(), params.name, params.files, params.overwrite ?? false);
+        return text(`created website ${result.name}: ${result.files} files, ${result.bytes} bytes. use publish_website("${result.name}") when they want it live`);
+      } catch (error) {
+        websiteToolError(error);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "update_website_file",
+    label: "Update website file",
+    description: "Create or replace one file in an existing website workspace",
+    promptSnippet: "Update one file in a website workspace",
+    parameters: Type.Object({
+      name: Type.String({ description: "Existing site name" }),
+      path: Type.String({ description: "Relative file path to create or replace" }),
+      content: Type.String({ description: "Complete new file contents" }),
+      encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")], { default: "utf8" })),
+    }),
+    async execute(_toolCallId, params) {
+      try {
+        const path = await updateSiteFile(requireWorkspace(), params.name, params);
+        return text(`updated ${path} in ${validateSiteName(params.name)}`);
+      } catch (error) {
+        websiteToolError(error);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "list_websites",
+    label: "List websites",
+    description: "List saved website workspaces",
+    promptSnippet: "List saved website workspaces",
+    parameters: Type.Object({}),
+    async execute() {
+      try {
+        const sites = await listWebsites(requireWorkspace());
+        return text(sites.length ? sites.map((site) => `${site.name}: ${site.files} files`).join("\n") : "no websites yet");
+      } catch (error) {
+        websiteToolError(error);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "read_website_file",
+    label: "Read website file",
+    description: "Read a text file from a website workspace before editing it",
+    promptSnippet: "Read a website file before editing it",
+    parameters: Type.Object({
+      name: Type.String({ description: "Site name" }),
+      path: Type.String({ description: "Relative file path" }),
+    }),
+    async execute(_toolCallId, params) {
+      try {
+        return text(truncate(await readWebsiteFile(requireWorkspace(), params.name, params.path), 30000));
+      } catch (error) {
+        websiteToolError(error);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "publish_website",
+    label: "Publish website",
+    description: "Publish saved websites to Cloudflare Pages and return the live URL",
+    promptSnippet: "Publish a saved website to Cloudflare Pages",
+    promptGuidelines: [
+      "Only publish when the person explicitly asks for a live/public link or says to publish/deploy.",
+      "Publishing keeps every saved website live under its own /site-name/ path in the configured Pages project.",
+    ],
+    parameters: Type.Object({
+      name: Type.String({ description: "Site name to link after publishing" }),
+    }),
+    async execute(_toolCallId, params) {
+      try {
+        const result = await publishWebsites(requireWorkspace(), pagesConfig(), validateSiteName(params.name));
+        const status = result.customDomainStatus ? ` (custom domain ${result.customDomainStatus})` : "";
+        return text(`published ${result.files} files across ${result.sites.length} sites${status}: ${result.url}`);
+      } catch (error) {
+        websiteToolError(error);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "send_file",
+    label: "Send file",
+    description: "Attach a downloadable file to your reply in this Discord channel from inline content or a saved website file. Up to 10 files and 8 MiB total per reply.",
+    promptSnippet: "Attach a downloadable file to your Discord reply",
+    parameters: Type.Object({
+      filename: Type.String({ description: "Attachment filename, without directories" }),
+      content: Type.Optional(Type.String({ description: "Complete file content; omit when using a saved website file" })),
+      encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")])),
+      site: Type.Optional(Type.String({ description: "Saved website name; use with path instead of content" })),
+      path: Type.Optional(Type.String({ description: "Relative file path inside the saved website" })),
+    }),
+    async execute(_toolCallId, params) {
+      if (channelId === null) return text("file attachments are unavailable in this session");
+      checkFileLimits(turnFiles, turnFileBytes, 0);
+      const { filename, source } = validateFileInput(params);
+      const data = source.content !== undefined
+        ? decodeFileContent(source.content, source.encoding)
+        : await readWebsiteFileBytes(requireWorkspace(), source.site, source.path, MAX_DISCORD_FILE_BYTES);
+      checkFileLimits(turnFiles, turnFileBytes, data.byteLength);
+      db.prepare(
+        "INSERT INTO pending_files (guild_id, channel_id, filename, data, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(guildId, channelId, filename, data, Math.floor(Date.now() / 1000));
+      turnFiles += 1;
+      turnFileBytes += data.byteLength;
+      return text(`queued file ${filename}`);
     },
   });
 
