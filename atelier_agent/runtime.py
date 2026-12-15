@@ -18,6 +18,9 @@ IDLE_SECONDS = 15 * 60
 TURN_TIMEOUT = 120
 JOB_TIMEOUT = 20 * 60
 MAX_JOB_SUMMARY_CHARS = 6000
+# Workers draft whole files while thinking, so a single message can think far longer than a chat turn.
+MAX_JOB_THINKING_CHARS = 60_000
+JOB_CANCELLED = "the job was cancelled"
 MAX_ASSISTANT_CHARS = 3500
 MAX_THINKING_CHARS = 12_000
 _REPETITION_MIN_UNIT = 12
@@ -27,7 +30,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task,start_website_task"
 # Coding workers write files in their own job workspace and can research; they cannot run anything.
 WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch"
 BASE_FLAGS = [
@@ -195,7 +198,7 @@ class AgentRuntime:
         return Path(data_dir) / "jobs" / str(job_id) / "work"
 
     async def run_job(
-        self, job_id: int, config: RuntimeConfig, prompt: str, base_job_id: int | None = None
+        self, job_id: int, config: RuntimeConfig, prompt: str, base: Path | None = None
     ) -> str:
         """Run a coding job in its own pi process, outside every channel lock. Returns the worker's summary."""
         job_root = Path(config.data_dir) / "jobs" / str(job_id)
@@ -205,7 +208,6 @@ class AgentRuntime:
             directory.mkdir(parents=True, exist_ok=True)
             os.chmod(directory, 0o700)
         if not work.exists():
-            base = self.job_workspace(config.data_dir, base_job_id) if base_job_id else None
             if base is not None and base.is_dir():
                 shutil.copytree(base, work, symlinks=False)
             else:
@@ -233,12 +235,14 @@ class AgentRuntime:
         self._jobs[job_id] = child
         try:
             async with asyncio.timeout(JOB_TIMEOUT):
-                return await self._prompt(child, prompt, max_chars=MAX_JOB_SUMMARY_CHARS)
+                return await self._prompt(
+                    child, prompt, max_chars=MAX_JOB_SUMMARY_CHARS, max_thinking=MAX_JOB_THINKING_CHARS
+                )
         except TimeoutError:
-            raise AgentError("the coding job took too long") from None
+            raise AgentError("the job took too long") from None
         except AgentError:
             if job_id in self._cancelled_jobs:
-                raise AgentError("the coding job was cancelled") from None
+                raise AgentError(JOB_CANCELLED) from None
             raise
         finally:
             self._jobs.pop(job_id, None)
@@ -473,6 +477,7 @@ class AgentRuntime:
         *,
         guard_output: bool = True,
         max_chars: int = MAX_ASSISTANT_CHARS,
+        max_thinking: int = MAX_THINKING_CHARS,
     ) -> str:
         request_id = self._next_id(child)
         payload = {"id": request_id, "type": "prompt", "message": message}
@@ -508,7 +513,7 @@ class AgentRuntime:
                             last_text_check = len(text_buf)
                     elif sub_type == "thinking_delta":
                         thinking_buf += delta
-                        if len(thinking_buf) > MAX_THINKING_CHARS or (
+                        if len(thinking_buf) > max_thinking or (
                             len(thinking_buf) - last_thinking_check >= 64 and _has_repetition_loop(thinking_buf)
                         ):
                             child.broken = True

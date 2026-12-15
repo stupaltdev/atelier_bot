@@ -37,8 +37,11 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)",
 );
 db.exec(
-  "CREATE TABLE IF NOT EXISTS coding_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, title TEXT NOT NULL, task TEXT NOT NULL, base_job_id INTEGER, status TEXT NOT NULL, requester_id INTEGER, trigger_message_id INTEGER, summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER)",
+  "CREATE TABLE IF NOT EXISTS coding_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, title TEXT NOT NULL, task TEXT NOT NULL, base_job_id INTEGER, status TEXT NOT NULL, requester_id INTEGER, trigger_message_id INTEGER, summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, site_name TEXT)",
 );
+if (!(db.prepare("PRAGMA table_info(coding_jobs)").all() as { name: string }[]).some((col) => col.name === "site_name")) {
+  db.exec("ALTER TABLE coding_jobs ADD COLUMN site_name TEXT");
+}
 db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
 );
@@ -57,6 +60,18 @@ function pagesConfig(): PublishConfig {
     projectName: (process.env.ATELIER_PAGES_PROJECT ?? "").trim(),
     customDomain: (process.env.ATELIER_PAGES_DOMAIN ?? "").trim() || undefined,
   };
+}
+
+function siteJobRunning(name: string): boolean {
+  const row = db
+    .prepare("SELECT 1 FROM coding_jobs WHERE guild_id = ? AND site_name = ? AND status IN ('pending', 'running')")
+    .get(guildId, name);
+  return row !== undefined;
+}
+
+function assertSiteIdle(rawName: string): void {
+  const name = validateSiteName(rawName);
+  if (siteJobRunning(name)) throw new Error(`a background website job is still building ${name}; wait for it to finish`);
 }
 
 function websiteToolError(error: unknown): never {
@@ -437,7 +452,7 @@ export default function (pi: ExtensionAPI) {
     description: "Create a static website workspace from HTML, CSS, JavaScript, and asset files",
     promptSnippet: "Create a static website from complete file contents",
     promptGuidelines: [
-      "Use create_website when someone asks you to make a website. Generate polished complete files yourself, always including index.html, then use publish_website only when they ask to publish or want a live link.",
+      "For a new website or a full rework, prefer start_website_task so it builds in the background. Use create_website only for a tiny site you can write in one go. Generate polished complete files, always including index.html, then use publish_website only when they ask to publish or want a live link.",
       "Use lowercase paths. For images or other binary assets, pass base64 content and encoding base64; otherwise omit encoding.",
       "Link local assets relatively (style.css or ./app.js), never root-absolute (/style.css), because each site publishes under its own /<site-name>/ path.",
       "If asked to remake an existing site, pass overwrite:true. Otherwise choose a fresh lowercase hyphenated name.",
@@ -456,6 +471,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params) {
       try {
+        assertSiteIdle(params.name);
         const result = await writeSiteFiles(requireWorkspace(), params.name, params.files, params.overwrite ?? false);
         return text(`created website ${result.name}: ${result.files} files, ${result.bytes} bytes. use publish_website("${result.name}") when they want it live`);
       } catch (error) {
@@ -477,6 +493,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params) {
       try {
+        assertSiteIdle(params.name);
         const path = await updateSiteFile(requireWorkspace(), params.name, params);
         return text(`updated ${path} in ${validateSiteName(params.name)}`);
       } catch (error) {
@@ -644,18 +661,8 @@ export default function (pi: ExtensionAPI) {
       continue_job: Type.Optional(Type.Integer({ minimum: 1, description: "Finished job id whose files to start from" })),
     }),
     async execute(_toolCallId, params) {
-      if (channelId === null) return text("coding jobs are unavailable in this session");
-      if (turnJobs >= 1) return text("already started a coding job this turn");
-      const title = params.title.trim().replace(/\s+/g, " ").slice(0, 80);
-      const task = params.task.trim();
-      if (!title || !task) return text("pass a title and a task");
-      if (task.length > MAX_JOB_TASK_CHARS) return text(`task is too long: max ${MAX_JOB_TASK_CHARS} characters`);
-      const active = db
-        .prepare("SELECT count(*) AS n FROM coding_jobs WHERE guild_id = ? AND status IN ('pending', 'running')")
-        .get(guildId) as { n: number };
-      if (active.n >= MAX_ACTIVE_JOBS) {
-        return text(`${MAX_ACTIVE_JOBS} coding jobs are already running; tell them to wait for one to finish`);
-      }
+      const blocked = jobBlocker(params.title, params.task);
+      if (blocked) return text(blocked);
       if (params.continue_job !== undefined) {
         const base = db
           .prepare("SELECT status FROM coding_jobs WHERE id = ? AND guild_id = ?")
@@ -663,16 +670,69 @@ export default function (pi: ExtensionAPI) {
         if (!base) return text(`no coding job #${params.continue_job}`);
         if (base.status !== "done") return text(`coding job #${params.continue_job} is ${base.status}, not done`);
       }
-      const result = db
-        .prepare(
-          "INSERT INTO coding_jobs (guild_id, channel_id, title, task, base_job_id, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-        )
-        .run(guildId, channelId, title, task, params.continue_job ?? null, Math.floor(Date.now() / 1000));
-      turnJobs += 1;
+      const id = queueJob(params.title, params.task, params.continue_job ?? null, null);
       return text(
-        `queued coding job #${result.lastInsertRowid}. it starts after your reply and replies to the requester with the files when done. ` +
+        `queued coding job #${id}. it starts after your reply and replies to the requester with the files when done. ` +
           "tell them in one short line that you're on it",
       );
     },
   });
+
+  pi.registerTool({
+    name: "start_website_task",
+    label: "Start website task",
+    description:
+      "Hand building or reworking a whole static website to a background worker. It returns at once; the worker writes the site " +
+      "into the saved website workspace and replies to the person who asked when done. Reusing an existing site name reworks that site. " +
+      "Publishing stays separate: use publish_website afterwards only when they ask for a live link.",
+    promptSnippet: "Start a background job that builds or reworks a saved website and replies to the requester when done",
+    parameters: Type.Object({
+      name: Type.String({ description: "Lowercase hyphenated site name; an existing name reworks that site" }),
+      task: Type.String({
+        description: "Complete, self-contained brief: purpose, pages, content, style, and relevant chat context",
+      }),
+    }),
+    async execute(_toolCallId, params) {
+      let name: string;
+      try {
+        name = validateSiteName(params.name);
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error));
+      }
+      const blocked = jobBlocker(name, params.task);
+      if (blocked) return text(blocked);
+      if (siteJobRunning(name)) return text(`a background job is already building ${name}`);
+      const exists = workspaceRoot !== "" && existsSync(join(workspaceRoot, name));
+      const id = queueJob(name, params.task, null, name);
+      return text(
+        `queued website job #${id} to ${exists ? "rework" : "build"} ${name}. it starts after your reply and replies to the requester when done. ` +
+          "tell them in one short line that you're on it",
+      );
+    },
+  });
+
+  function jobBlocker(title: string, task: string): string | null {
+    if (channelId === null) return "background jobs are unavailable in this session";
+    if (turnJobs >= 1) return "already started a background job this turn";
+    if (!title.trim() || !task.trim()) return "pass a title and a task";
+    if (task.trim().length > MAX_JOB_TASK_CHARS) return `task is too long: max ${MAX_JOB_TASK_CHARS} characters`;
+    const active = db
+      .prepare("SELECT count(*) AS n FROM coding_jobs WHERE guild_id = ? AND status IN ('pending', 'running')")
+      .get(guildId) as { n: number };
+    if (active.n >= MAX_ACTIVE_JOBS) {
+      return `${MAX_ACTIVE_JOBS} background jobs are already running; tell them to wait for one to finish`;
+    }
+    return null;
+  }
+
+  function queueJob(rawTitle: string, task: string, baseJobId: number | null, siteName: string | null): number | bigint {
+    const title = rawTitle.trim().replace(/\s+/g, " ").slice(0, 80);
+    const result = db
+      .prepare(
+        "INSERT INTO coding_jobs (guild_id, channel_id, title, task, base_job_id, status, created_at, site_name) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+      )
+      .run(guildId, channelId, title, task.trim(), baseJobId, Math.floor(Date.now() / 1000), siteName);
+    turnJobs += 1;
+    return result.lastInsertRowid;
+  }
 }
