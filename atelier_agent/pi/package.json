@@ -7,6 +7,6 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --experimental-strip-types --test site-publisher.test.ts discord-files.test.ts"
+    "test": "node --experimental-strip-types --test site-publisher.test.ts discord-files.test.ts coding-workspace.test.ts"
   }
 }

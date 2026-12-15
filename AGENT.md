@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `start_coding_task` (background coding jobs, below), and the website tools below.
 No general filesystem or shell access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -26,7 +26,7 @@ No general filesystem or shell access. It can read images, sees reactions and th
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
-- `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`.
+- `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.
 - First use opts a member in automatically. Opted-out members are not stored and cannot use the bot.
 
 ## Admin dashboard
@@ -50,6 +50,22 @@ Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/
 Ask Nib for a download (for example, a code file, text file, SVG, or a file from a saved website).
 Nib uses `send_file` to attach it to its reply in the current channel, with or without reply text.
 It can attach up to 10 files per turn, with an 8 MiB limit per file and 8 MiB total.
+
+## Background coding jobs
+
+When someone asks for code bigger than a quick snippet, Nib calls `start_coding_task` and replies that it's on it.
+After that turn, the bot starts a separate `pi` worker process for the job, outside the channel's lock. Nib keeps
+chatting in every channel while the job runs. When the worker finishes, the bot replies to the message that asked for
+the job, with the worker's summary and the files attached. A flat set of up to 10 files goes as individual attachments.
+Anything nested or bigger goes as one zip, within 8 MiB. Nib hears about the finished job on that channel's next turn,
+so a follow-up ("add X to that") can pass `continue_job` and start from the earlier job's files.
+
+- Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search` and
+  `web_fetch`. They cannot run, install, or test anything, and every path stays inside the job's workspace,
+  `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
+- At most 2 jobs run at once, one per turn, each up to 20 minutes.
+- `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
+- A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
 
 ## Website publishing
 

@@ -4,6 +4,7 @@ import io
 import os
 import re
 import time
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 
@@ -16,14 +17,16 @@ from .prompt import (
     SYSTEM_PROMPT,
     build_reaction_prompt,
     build_turn,
+    build_worker_prompt,
     format_context,
+    format_job_notes,
     format_memories,
     format_reactions,
     format_reply,
     speaker_label,
 )
 from .runtime import AgentError, AgentRuntime, RuntimeConfig
-from .store import PendingFile, PendingReaction, Store, StoredMessage
+from .store import MAX_ACTIVE_JOBS, CodingJob, PendingFile, PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
 OPT_IN_NOTICE = (
@@ -42,6 +45,9 @@ MAX_REPLY_CHUNKS = 2
 REACTION_COOLDOWN_SECONDS = 180
 REACTION_MAX_AGE_SECONDS = 30 * 60
 REACTION_ENGAGED_CAP = 500
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+MAX_JOB_NOTES = 5
 _NO_REPLY_RE = re.compile(re.escape(NO_REPLY_TOKEN), re.IGNORECASE)
 _STRIP_FOR_SUMMON = re.compile(r"https?://\S+|<a?:\w+:\d+>|<@!?\d+>|<@&\d+>|<#\d+>")
 NO_MENTIONS = discord.AllowedMentions(
@@ -55,6 +61,10 @@ _guild_id: int | None = None
 _channel_locks: dict[int, asyncio.Lock] = {}
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
+# Finished coding jobs the channel's agent hears about on its next turn.
+_job_notes: dict[int, list[str]] = {}
+_job_tasks: set[asyncio.Task] = set()
+_interrupted_jobs: list[CodingJob] = []
 
 
 def _strip_no_reply(text: str) -> str:
@@ -339,6 +349,7 @@ async def _run_turn(
     bot_id = _bot.user.id if _bot and _bot.user else None
     pending: list[PendingReaction] = []
     pending_files: list[PendingFile] = []
+    jobs: list[CodingJob] = []
 
     async with _channel_lock(channel.id):
         seen = store.last_seen(channel.id)
@@ -368,11 +379,14 @@ async def _run_turn(
             bot_id=bot_id,
         )
         memories_block = format_memories(memories_list, profiles)
+        if not reaction_event:
+            notes_block = format_job_notes(_job_notes.pop(channel.id, []))
+            context = "\n\n".join(block for block in (notes_block, context) if block)
 
         answer_error: AgentError | None = None
 
         async def _ask() -> str:
-            nonlocal answer_error, pending_files
+            nonlocal answer_error, pending_files, jobs
             images = await _read_images(attachments or [])
             turn = build_turn(
                 _discord_name(author),
@@ -391,6 +405,7 @@ async def _run_turn(
             )
             store.clear_pending_reactions(channel.id)
             store.clear_pending_files(channel.id)
+            store.clear_pending_jobs(channel.id)
             try:
                 ans = await runtime.ask(channel.id, config, turn, images)
                 if not reaction_event:
@@ -402,8 +417,10 @@ async def _run_turn(
             finally:
                 if reaction_event:
                     store.clear_pending_files(channel.id)
+                    store.clear_pending_jobs(channel.id)
                 else:
                     pending_files = store.pop_pending_files(channel.id)
+                    jobs = store.claim_pending_jobs(channel.id, author.id, trigger.id)
 
         if reaction_event:
             answer = await _ask()
@@ -415,6 +432,8 @@ async def _run_turn(
     await _apply_pending_reactions(channel, trigger, pending)
     if reaction_event:
         return
+    for job in jobs:
+        _launch_job(job, trigger, author, config)
     if answer_error is not None and (pending or pending_files) and str(answer_error) == "the agent did not answer":
         store.set_last_seen(channel.id, trigger.id)
         answer = ""
@@ -436,6 +455,118 @@ async def _run_turn(
                 await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
         else:
             await channel.send(chunk, allowed_mentions=NO_MENTIONS)
+
+
+def _launch_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
+    task = asyncio.create_task(_run_job(job, trigger, author, config))
+    _job_tasks.add(task)
+    task.add_done_callback(_job_tasks.discard)
+
+
+def _job_slug(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "files"
+
+
+def _pack_job_files(job: CodingJob, data_dir: str) -> tuple[list[tuple[str, bytes]], list[str], str]:
+    """Attachments for a job's workspace: flat small sets go as-is, anything nested or bigger as one zip."""
+    root = AgentRuntime.job_workspace(data_dir, job.id)
+    paths = sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()) if root.is_dir() else []
+    names = [p.relative_to(root).as_posix() for p in paths]
+    if not paths:
+        return [], names, ""
+    sizes = [p.stat().st_size for p in paths]
+    if len(paths) <= MAX_ATTACHMENTS and "/" not in "".join(names) and sum(sizes) <= MAX_ATTACHMENT_BYTES:
+        return [(name, p.read_bytes()) for name, p in zip(names, paths)], names, ""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, p in zip(names, paths):
+            archive.write(p, name)
+    data = buffer.getvalue()
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        return [], names, f"the files are too big to attach ({len(data) // (1024 * 1024)} MB zipped)"
+    return [(f"job-{job.id}-{_job_slug(job.title)}.zip", data)], names, ""
+
+
+async def _deliver_job(job: CodingJob, trigger: discord.Message, author, text: str, files: list[tuple[str, bytes]]):
+    channel = trigger.channel
+    chunks = _split(text)[:MAX_REPLY_CHUNKS]
+    attachments = [discord.File(io.BytesIO(data), filename=name) for name, data in files]
+    try:
+        await trigger.reply(chunks[0], files=attachments, allowed_mentions=NO_MENTIONS)
+    except discord.HTTPException:
+        # The original message is gone: post in the channel and ping the requester instead.
+        attachments = [discord.File(io.BytesIO(data), filename=name) for name, data in files]
+        await channel.send(
+            f"<@{author.id}> {chunks[0]}"[:2000],
+            files=attachments,
+            allowed_mentions=discord.AllowedMentions(users=[author], roles=False, everyone=False),
+        )
+    for chunk in chunks[1:]:
+        await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def _run_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
+    requester = speaker_label(_discord_name(author), author.id, author.name)
+    prompt = build_worker_prompt(
+        job.title, job.task, requester, getattr(trigger.channel, "name", None) or "unknown", job.base_job_id
+    )
+    try:
+        summary = await runtime.run_job(job.id, config, prompt, job.base_job_id)
+        status = "done"
+    except AgentError as e:
+        summary = str(e)
+        status = "cancelled" if summary == "the coding job was cancelled" else "failed"
+    except Exception as e:
+        print(f"atelier agent: coding job {job.id} crashed: {e!r}")
+        summary, status = "the coding job crashed", "failed"
+    summary = _strip_no_reply(summary)
+    try:
+        files, names, files_note = await asyncio.to_thread(_pack_job_files, job, config.data_dir)
+    except OSError as e:
+        print(f"atelier agent: coding job {job.id} files unreadable: {e!r}")
+        files, names, files_note = [], [], "couldn't read the files"
+    store.finish_job(job.id, status, summary)
+
+    header = f"-# coding job #{job.id}: {job.title}"
+    if status == "done":
+        body = summary or "done"
+    else:
+        body = "cancelled that coding job" if status == "cancelled" else f"that coding job failed: {summary}"
+        if files:
+            body += "\nhere's what it wrote before stopping"
+    text = "\n".join(part for part in (header, body, files_note and f"-# {files_note}") if part)
+    try:
+        await _deliver_job(job, trigger, author, text, files)
+    except discord.HTTPException as e:
+        print(f"atelier agent: coding job {job.id} reply failed: {e!r}")
+
+    listed = ", ".join(names[:8]) + (f" (+{len(names) - 8} more)" if len(names) > 8 else "")
+    note = f'#{job.id} "{job.title}" for {requester}: {status}. {summary[:400]}'
+    if listed:
+        note += f" files: {listed}"
+    notes = _job_notes.setdefault(trigger.channel.id, [])
+    notes.append(note)
+    del notes[:-MAX_JOB_NOTES]
+
+
+async def _report_interrupted_jobs() -> None:
+    while _interrupted_jobs:
+        job = _interrupted_jobs.pop(0)
+        channel = _bot.get_channel(job.channel_id)
+        if channel is None or job.requester_id is None:
+            continue
+        text = f"-# coding job #{job.id}: {job.title}\ni got restarted mid job so that one got cut off, ask again"
+        try:
+            trigger = await channel.fetch_message(job.trigger_message_id)
+            await trigger.reply(text, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException:
+            try:
+                await channel.send(
+                    f"<@{job.requester_id}> {text}",
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                )
+            except discord.HTTPException:
+                continue
 
 
 def _with_notice(notice: str, text: str) -> str:
@@ -518,6 +649,7 @@ def setup(bot: discord.Bot) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "atelier.sqlite")
     runtime = AgentRuntime()
+    _interrupted_jobs.extend(store.interrupt_running_jobs())
 
     @tasks.loop(minutes=1)
     async def _reaper():
@@ -528,6 +660,7 @@ def setup(bot: discord.Bot) -> None:
         if not _reaper.is_running():
             _reaper.start()
         _sync_emojis_from_guild(bot.get_guild(_guild_id))
+        await _report_interrupted_jobs()
 
     @bot.listen("on_guild_emojis_update")
     async def _on_guild_emojis_update(guild: discord.Guild, _before, _after):
@@ -792,6 +925,37 @@ def setup(bot: discord.Bot) -> None:
         summon_line = ", ".join(f"`{w}`" for w in words) if words else "none"
         await ctx.respond(
             f"your status: {status}\nyour timezone: {tz_line}\nyour summon words: {summon_line}",
+            ephemeral=True,
+        )
+
+    @agent_group.command(name="jobs", description="List running coding jobs")
+    async def agent_jobs(ctx: discord.ApplicationContext):
+        active = store.active_jobs()
+        if not active:
+            await ctx.respond("no coding jobs running", ephemeral=True)
+            return
+        now = int(time.time())
+        lines = [f"{len(active)}/{MAX_ACTIVE_JOBS} coding jobs running:"]
+        for job in active:
+            minutes = max(0, now - (job.started_at or now)) // 60
+            lines.append(f"**#{job.id}** {job.title} for <@{job.requester_id}> in <#{job.channel_id}>, {minutes}m in")
+        await ctx.respond("\n".join(lines)[:2000], ephemeral=True)
+
+    @agent_group.command(name="canceljob", description="Cancel a coding job you started")
+    async def agent_canceljob(
+        ctx: discord.ApplicationContext,
+        job_id: discord.Option(int, "Job number from /agent jobs", name="id", min_value=1),
+    ):
+        job = store.get_job(job_id)
+        if job is None or job.status != "running":
+            await ctx.respond(f"no running coding job #{job_id}", ephemeral=True)
+            return
+        if job.requester_id != ctx.author.id and not await _is_admin(ctx.author):
+            await ctx.respond("only the person who asked (or an admin) can cancel it", ephemeral=True)
+            return
+        cancelled = await runtime.cancel_job(job_id)
+        await ctx.respond(
+            f"cancelling coding job #{job_id}" if cancelled else f"coding job #{job_id} isn't running here",
             ephemeral=True,
         )
 

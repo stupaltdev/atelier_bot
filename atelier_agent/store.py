@@ -98,6 +98,22 @@ CREATE TABLE IF NOT EXISTS dream_log (
   summary TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS coding_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  task TEXT NOT NULL,
+  base_job_id INTEGER,
+  status TEXT NOT NULL,
+  requester_id INTEGER,
+  trigger_message_id INTEGER,
+  summary TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS coding_jobs_status ON coding_jobs(status, channel_id);
 CREATE TABLE IF NOT EXISTS agent_admins (
   user_id INTEGER PRIMARY KEY,
   added_by INTEGER NOT NULL,
@@ -159,6 +175,31 @@ class PendingReaction:
     emoji: str
 
 
+# Keep in sync with MAX_ACTIVE_JOBS in atelier_agent/pi/atelier-tools.ts.
+MAX_ACTIVE_JOBS = 2
+_JOB_COLUMNS = (
+    "id, guild_id, channel_id, title, task, base_job_id, status, requester_id, trigger_message_id, summary,"
+    " created_at, started_at, finished_at"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CodingJob:
+    id: int
+    guild_id: int
+    channel_id: int
+    title: str
+    task: str
+    base_job_id: int | None
+    status: str
+    requester_id: int | None
+    trigger_message_id: int | None
+    summary: str
+    created_at: int
+    started_at: int | None
+    finished_at: int | None
+
+
 @dataclasses.dataclass(frozen=True)
 class PendingFile:
     filename: str
@@ -201,6 +242,7 @@ class Store:
                 self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_profiles WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_summon_words WHERE user_id=?", (user_id,))
+                self._db.execute("DELETE FROM coding_jobs WHERE requester_id=?", (user_id,))
 
     def add_message(self, m: StoredMessage) -> None:
         with self._lock, self._db:
@@ -495,6 +537,50 @@ class Store:
     def clear_pending_files(self, channel_id: int) -> None:
         with self._lock, self._db:
             self._db.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
+
+    def clear_pending_jobs(self, channel_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM coding_jobs WHERE channel_id=? AND status='pending'", (channel_id,))
+
+    def claim_pending_jobs(self, channel_id: int, requester_id: int, trigger_message_id: int) -> list[CodingJob]:
+        """Jobs the agent queued this turn start running on behalf of the member who triggered it."""
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "UPDATE coding_jobs SET status='running', requester_id=?, trigger_message_id=?, started_at=?"
+                f" WHERE channel_id=? AND status='pending' RETURNING {_JOB_COLUMNS}",
+                (requester_id, trigger_message_id, int(time.time()), channel_id),
+            ).fetchall()
+        return [CodingJob(*row) for row in sorted(rows)]
+
+    def finish_job(self, job_id: int, status: str, summary: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE coding_jobs SET status=?, summary=?, finished_at=? WHERE id=?",
+                (status, summary[:2000], int(time.time()), job_id),
+            )
+
+    def get_job(self, job_id: int) -> CodingJob | None:
+        with self._lock:
+            row = self._db.execute(f"SELECT {_JOB_COLUMNS} FROM coding_jobs WHERE id=?", (job_id,)).fetchone()
+        return CodingJob(*row) if row else None
+
+    def active_jobs(self) -> list[CodingJob]:
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT {_JOB_COLUMNS} FROM coding_jobs WHERE status='running' ORDER BY id"
+            ).fetchall()
+        return [CodingJob(*row) for row in rows]
+
+    def interrupt_running_jobs(self) -> list[CodingJob]:
+        """At startup: jobs from a previous process can't resume, so mark them interrupted."""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM coding_jobs WHERE status='pending'")
+            rows = self._db.execute(
+                "UPDATE coding_jobs SET status='interrupted', finished_at=?"
+                f" WHERE status='running' RETURNING {_JOB_COLUMNS}",
+                (int(time.time()),),
+            ).fetchall()
+        return [CodingJob(*row) for row in sorted(rows)]
 
     def sync_guild_emojis(self, guild_id: int, emojis: Iterable[tuple[int, str, bool]]) -> None:
         items = [(guild_id, eid, name, int(animated)) for eid, name, animated in emojis]

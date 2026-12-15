@@ -11,11 +11,13 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT
+from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT, WORKER_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
 IDLE_SECONDS = 15 * 60
 TURN_TIMEOUT = 120
+JOB_TIMEOUT = 20 * 60
+MAX_JOB_SUMMARY_CHARS = 6000
 MAX_ASSISTANT_CHARS = 3500
 MAX_THINKING_CHARS = 12_000
 _REPETITION_MIN_UNIT = 12
@@ -25,8 +27,10 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file"
-PI_FLAGS = [
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task"
+# Coding workers write files in their own job workspace and can research; they cannot run anything.
+WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch"
+BASE_FLAGS = [
     "--mode",
     "rpc",
     "--thinking",
@@ -38,9 +42,9 @@ PI_FLAGS = [
     "-nc",
     "--no-mcp",
     "--no-themes",
-    "-t",
-    ATELIER_TOOLS,
 ]
+PI_FLAGS = [*BASE_FLAGS, "-t", ATELIER_TOOLS]
+WORKER_FLAGS = [*BASE_FLAGS, "-t", WORKER_TOOLS]
 STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
 # Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
 FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
@@ -152,6 +156,7 @@ def _finalize_dream_db(
         try:
             with conn:
                 conn.execute("DELETE FROM pending_files WHERE channel_id=?", (channel_id,))
+                conn.execute("DELETE FROM coding_jobs WHERE channel_id=? AND status='pending'", (channel_id,))
                 if summary is None:
                     return
                 conn.execute("DELETE FROM pending_reactions WHERE channel_id=?", (channel_id,))
@@ -174,10 +179,79 @@ class AgentRuntime:
         self._configs: dict[int, RuntimeConfig] = {}
         self._reaper_tasks: set[asyncio.Task] = set()
         self._maintenance_tasks: dict[int, asyncio.Task] = {}
+        self._jobs: dict[int, _Child] = {}
+        self._cancelled_jobs: set[int] = set()
 
     @property
     def tools_path(self) -> str:
         return str(Path(__file__).parent / "pi" / "atelier-tools.ts")
+
+    @property
+    def worker_tools_path(self) -> str:
+        return str(Path(__file__).parent / "pi" / "worker-tools.ts")
+
+    @staticmethod
+    def job_workspace(data_dir: str, job_id: int) -> Path:
+        return Path(data_dir) / "jobs" / str(job_id) / "work"
+
+    async def run_job(
+        self, job_id: int, config: RuntimeConfig, prompt: str, base_job_id: int | None = None
+    ) -> str:
+        """Run a coding job in its own pi process, outside every channel lock. Returns the worker's summary."""
+        job_root = Path(config.data_dir) / "jobs" / str(job_id)
+        work = self.job_workspace(config.data_dir, job_id)
+        session = job_root / "session"
+        for directory in (job_root.parent, job_root, session):
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+        if not work.exists():
+            base = self.job_workspace(config.data_dir, base_job_id) if base_job_id else None
+            if base is not None and base.is_dir():
+                shutil.copytree(base, work, symlinks=False)
+            else:
+                work.mkdir(mode=0o700)
+        agent_dir = self._prepare_agent_dir(config)
+        env = self._base_env(config, agent_dir)
+        env["ATELIER_JOB_DIR"] = str(work)
+        args = [
+            self.pi_bin,
+            *WORKER_FLAGS,
+            "--provider",
+            config.provider,
+            "--model",
+            config.model,
+            "--system-prompt",
+            WORKER_PROMPT,
+            "--session-dir",
+            str(session),
+            "-e",
+            self.tools_path,
+            "-e",
+            self.worker_tools_path,
+        ]
+        child = await self._start(args, work, env, config)
+        self._jobs[job_id] = child
+        try:
+            async with asyncio.timeout(JOB_TIMEOUT):
+                return await self._prompt(child, prompt, max_chars=MAX_JOB_SUMMARY_CHARS)
+        except TimeoutError:
+            raise AgentError("the coding job took too long") from None
+        except AgentError:
+            if job_id in self._cancelled_jobs:
+                raise AgentError("the coding job was cancelled") from None
+            raise
+        finally:
+            self._jobs.pop(job_id, None)
+            self._cancelled_jobs.discard(job_id)
+            await self._terminate(child)
+
+    async def cancel_job(self, job_id: int) -> bool:
+        child = self._jobs.get(job_id)
+        if child is None:
+            return False
+        self._cancelled_jobs.add(job_id)
+        await self._terminate(child)
+        return True
 
     def _lock(self, channel_id: int) -> asyncio.Lock:
         return self._locks.setdefault(channel_id, asyncio.Lock())
@@ -294,30 +368,48 @@ class AgentRuntime:
             self._children[channel_id] = child
         return child
 
-    async def _spawn(self, channel_id: int, config: RuntimeConfig) -> _Child:
+    @staticmethod
+    def _prepare_agent_dir(config: RuntimeConfig) -> Path:
         root = Path(config.data_dir) / "pi"
         empty = root / "empty"
-        sessions = root / "sessions" / str(channel_id)
         agent_dir = root / "agent"
-        for directory in (root, empty, agent_dir, sessions):
+        for directory in (root, empty, agent_dir):
             directory.mkdir(parents=True, exist_ok=True)
             os.chmod(directory, 0o700)
         # pi resolves auth.json keys as config values: "$" templates and a leading "!" runs a shell command.
         auth_key = config.api_key.replace("$", "$$")
         if auth_key.startswith("!"):
             auth_key = "$" + auth_key
-        tmp_path = agent_dir / f"auth.json.{os.getpid()}.{channel_id}.tmp"
+        tmp_path = agent_dir / f"auth.json.{os.getpid()}.{id(config)}.tmp"
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump({config.provider: {"type": "api_key", "key": auth_key}}, f)
         os.replace(tmp_path, agent_dir / "auth.json")
+        return agent_dir
 
+    @staticmethod
+    def _base_env(config: RuntimeConfig, agent_dir: Path) -> dict[str, str]:
         env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
         env.update(FORCED_ENV)
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         env["ATELIER_DB"] = config.db_path
-        env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SKILL_DIRS"] = os.pathsep.join(config.skill_dirs)
+        guild_id = _resolve_guild_id(config)
+        if guild_id:
+            env["ATELIER_GUILD_ID"] = str(guild_id)
+        if config.exa_api_key:
+            env["EXA_API_KEY"] = config.exa_api_key
+        return env
+
+    async def _spawn(self, channel_id: int, config: RuntimeConfig) -> _Child:
+        agent_dir = self._prepare_agent_dir(config)
+        root = agent_dir.parent
+        sessions = root / "sessions" / str(channel_id)
+        sessions.mkdir(parents=True, exist_ok=True)
+        os.chmod(sessions, 0o700)
+
+        env = self._base_env(config, agent_dir)
+        env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
         if config.cloudflare_account_id:
             env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
@@ -327,11 +419,6 @@ class AgentRuntime:
             env["ATELIER_PAGES_PROJECT"] = config.pages_project
         if config.pages_domain:
             env["ATELIER_PAGES_DOMAIN"] = config.pages_domain
-        guild_id = _resolve_guild_id(config)
-        if guild_id:
-            env["ATELIER_GUILD_ID"] = str(guild_id)
-        if config.exa_api_key:
-            env["EXA_API_KEY"] = config.exa_api_key
 
         args = [
             self.pi_bin,
@@ -348,10 +435,13 @@ class AgentRuntime:
             "-e",
             self.tools_path,
         ]
+        return await self._start(args, root / "empty", env, config)
+
+    async def _start(self, args: list[str], cwd: Path, env: dict[str, str], config: RuntimeConfig) -> _Child:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
-                cwd=str(empty),
+                cwd=str(cwd),
                 env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -382,6 +472,7 @@ class AgentRuntime:
         images: list[dict] | None = None,
         *,
         guard_output: bool = True,
+        max_chars: int = MAX_ASSISTANT_CHARS,
     ) -> str:
         request_id = self._next_id(child)
         payload = {"id": request_id, "type": "prompt", "message": message}
@@ -408,7 +499,7 @@ class AgentRuntime:
                 if isinstance(delta, str) and delta:
                     if sub_type == "text_delta":
                         text_buf += delta
-                        if len(text_buf) > MAX_ASSISTANT_CHARS or (
+                        if len(text_buf) > max_chars or (
                             len(text_buf) - last_text_check >= 32 and _has_repetition_loop(text_buf)
                         ):
                             child.broken = True
@@ -446,7 +537,7 @@ class AgentRuntime:
         text = ((response.get("data") or {}).get("text") or delivery or "").strip()
         if not text:
             raise AgentError("the agent did not answer")
-        if guard_output and (len(text) > MAX_ASSISTANT_CHARS or _has_repetition_loop(text)):
+        if guard_output and (len(text) > max_chars or _has_repetition_loop(text)):
             child.broken = True
             raise AgentError("the model got stuck in a repetition loop")
         return text

@@ -37,6 +37,9 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS pending_files (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)",
 );
 db.exec(
+  "CREATE TABLE IF NOT EXISTS coding_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, title TEXT NOT NULL, task TEXT NOT NULL, base_job_id INTEGER, status TEXT NOT NULL, requester_id INTEGER, trigger_message_id INTEGER, summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER)",
+);
+db.exec(
   "CREATE TABLE IF NOT EXISTS guild_emojis (guild_id INTEGER NOT NULL, emoji_id INTEGER NOT NULL, name TEXT NOT NULL, animated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, emoji_id))",
 );
 
@@ -61,6 +64,9 @@ function websiteToolError(error: unknown): never {
 }
 
 const MAX_REACTIONS_PER_TURN = 2;
+// Keep in sync with MAX_ACTIVE_JOBS in atelier_agent/store.py.
+const MAX_ACTIVE_JOBS = 2;
+const MAX_JOB_TASK_CHARS = 8000;
 const UNICODE_SHORTCODES: Record<string, string> = {
   sob: "😭",
   joy: "😂",
@@ -183,7 +189,9 @@ export default function (pi: ExtensionAPI) {
   let turnReactions = 0;
   let turnFiles = 0;
   let turnFileBytes = 0;
+  let turnJobs = 0;
   pi.on("agent_start", () => {
+    turnJobs = 0;
     turnReactions = 0;
     turnFiles = 0;
     turnFileBytes = 0;
@@ -617,6 +625,54 @@ export default function (pi: ExtensionAPI) {
       ).run(guildId, channelId, targetId, normalized, Math.floor(Date.now() / 1000));
       turnReactions += 1;
       return text(`queued reaction ${normalized}${targetId !== null ? ` on msg:${targetId}` : ""}`);
+    },
+  });
+
+  pi.registerTool({
+    name: "start_coding_task",
+    label: "Start coding task",
+    description:
+      "Hand a coding request (scripts, programs, components, configs, multi-file projects) to a background coding worker. " +
+      "It returns at once; the worker writes the files on its own and replies to the person who asked with a summary and the files. " +
+      "Workers write files only and cannot run or test code. Pass continue_job to build on a finished job's files.",
+    promptSnippet: "Start a background coding job that replies to the requester with files when done",
+    parameters: Type.Object({
+      title: Type.String({ description: "Short title, e.g. 'discord reminder bot'" }),
+      task: Type.String({
+        description: "Complete, self-contained spec: what to build, language, features, constraints, and relevant chat context",
+      }),
+      continue_job: Type.Optional(Type.Integer({ minimum: 1, description: "Finished job id whose files to start from" })),
+    }),
+    async execute(_toolCallId, params) {
+      if (channelId === null) return text("coding jobs are unavailable in this session");
+      if (turnJobs >= 1) return text("already started a coding job this turn");
+      const title = params.title.trim().replace(/\s+/g, " ").slice(0, 80);
+      const task = params.task.trim();
+      if (!title || !task) return text("pass a title and a task");
+      if (task.length > MAX_JOB_TASK_CHARS) return text(`task is too long: max ${MAX_JOB_TASK_CHARS} characters`);
+      const active = db
+        .prepare("SELECT count(*) AS n FROM coding_jobs WHERE guild_id = ? AND status IN ('pending', 'running')")
+        .get(guildId) as { n: number };
+      if (active.n >= MAX_ACTIVE_JOBS) {
+        return text(`${MAX_ACTIVE_JOBS} coding jobs are already running; tell them to wait for one to finish`);
+      }
+      if (params.continue_job !== undefined) {
+        const base = db
+          .prepare("SELECT status FROM coding_jobs WHERE id = ? AND guild_id = ?")
+          .get(params.continue_job, guildId) as { status: string } | undefined;
+        if (!base) return text(`no coding job #${params.continue_job}`);
+        if (base.status !== "done") return text(`coding job #${params.continue_job} is ${base.status}, not done`);
+      }
+      const result = db
+        .prepare(
+          "INSERT INTO coding_jobs (guild_id, channel_id, title, task, base_job_id, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+        )
+        .run(guildId, channelId, title, task, params.continue_job ?? null, Math.floor(Date.now() / 1000));
+      turnJobs += 1;
+      return text(
+        `queued coding job #${result.lastInsertRowid}. it starts after your reply and replies to the requester with the files when done. ` +
+          "tell them in one short line that you're on it",
+      );
     },
   });
 }
