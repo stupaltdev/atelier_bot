@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageSequence
 
 from atelier_agent.cog import setup as setup_agent
+from healing_stickers import LEVELS, build_layer, keep_out_zones
 
 ASSETS_DIR = Path(__file__).parent / "sticker_assets"
 HEALING_DIR = Path(__file__).parent / "healing-assets"
@@ -36,10 +37,15 @@ TINT_COLORS = {
 
 CORNERS = ["top left", "top right", "bottom left", "bottom right"]
 OUTPUT_FORMATS = ["gif", "jpeg"]
+YES_NO = ["yes", "no"]
 EXTENSIONS = {"gif": "gif", "jpeg": "jpg"}
 
 
 class NoFaceFound(Exception):
+    pass
+
+
+class NoRoomForStickers(Exception):
     pass
 
 
@@ -90,11 +96,12 @@ def quantize(frame: Image.Image, keep: Image.Image | None = None) -> Image.Image
     return frame.quantize(palette=pal, dither=Image.Dither.FLOYDSTEINBERG)
 
 
-def render(src: Image.Image, fmt: str, edit, keep: Image.Image | None = None) -> io.BytesIO:
+def render(src: Image.Image, fmt: str, edit, keep=None) -> io.BytesIO:
     """Run edit() on each RGBA frame and save the result as fmt.
 
     Animated inputs keep all frames when the output is a GIF; JPEG gets the first frame.
-    keep is an overlay whose colours must survive GIF quantization.
+    keep is an overlay whose colours must survive GIF quantization, or a function that
+    returns one once every frame is edited (for overlays that edit() builds).
     """
     animated = fmt == "gif" and getattr(src, "n_frames", 1) > 1
     frames, durations = [], []
@@ -108,6 +115,8 @@ def render(src: Image.Image, fmt: str, edit, keep: Image.Image | None = None) ->
     if fmt == "jpeg":
         frames[0].save(out, "JPEG", quality=95)
     else:
+        if callable(keep):
+            keep = keep()
         frames = [quantize(f, keep) for f in frames]
         animation = (
             dict(
@@ -276,18 +285,51 @@ def place_eyes(frame: Image.Image, pairs: list[tuple[complex, complex]]) -> Imag
     return frame
 
 
-def apply_healing(base_bytes: bytes, fmt: str = "gif") -> io.BytesIO:
+def apply_healing(
+    base_bytes: bytes,
+    fmt: str = "gif",
+    eyes: bool = True,
+    stickers: bool = True,
+    safezone: str = "medium",
+    margins: str = "medium",
+) -> io.BytesIO:
     src = Image.open(io.BytesIO(base_bytes))
     faces = []
+    layer = None
 
     def heal(frame: Image.Image) -> Image.Image:
-        nonlocal faces
-        # In animations, keep the last frame's faces if detection drops out for a frame.
-        faces = find_eyes(frame) or faces
-        return place_eyes(frame, faces)
+        nonlocal faces, layer
+        if eyes:
+            # In animations, keep the last frame's faces if detection drops out for a frame.
+            faces = find_eyes(frame) or faces
+            if not faces:
+                # No face (yet): no eyes to place, and stickers wait for the eyes so they can avoid them.
+                return frame
+            frame = place_eyes(frame, faces)
+        if stickers:
+            if layer is None:
+                # Scatter once, around the first faces found, so every frame gets the same stickers.
+                zones = keep_out_zones(faces, EYES.size, EYE_ANCHORS, safezone)
+                layer, count = build_layer(frame.size, zones, safezone, margins)
+                if not count and not eyes:
+                    raise NoRoomForStickers
+            frame.alpha_composite(layer)
+        return frame
 
-    result = render(src, fmt, heal, keep=EYES)
-    if not faces:
+    def keep() -> Image.Image:
+        # Colours that must survive GIF quantization: the eyes, plus the stickers if any.
+        if not stickers or layer is None:
+            return EYES
+        sample = layer.resize((max(1, layer.width // 4), max(1, layer.height // 4)))
+        if not eyes:
+            return sample
+        both = Image.new("RGBA", (EYES.width + sample.width, max(EYES.height, sample.height)))
+        both.paste(EYES, (0, 0))
+        both.paste(sample, (EYES.width, 0))
+        return both
+
+    result = render(src, fmt, heal, keep=keep)
+    if eyes and not faces:
         raise NoFaceFound
     return result
 
@@ -452,25 +494,48 @@ async def ship(
     await ctx.respond(f"💘 {first.mention} x {second.mention}: {score}% compatible")
 
 
-@bot.slash_command(name="healing", description="Put healing eyes on the faces in your image")
+@bot.slash_command(name="healing", description="Put healing eyes and stickers on your image")
 async def healing(
     ctx: discord.ApplicationContext,
     image: discord.Option(discord.Attachment, "The image to heal"),
     output_format: discord.Option(
         str, "Output format (default: gif)", name="format", choices=OUTPUT_FORMATS, default="gif"
     ),
+    eyes: discord.Option(
+        str, "Put healing eyes on faces (default: yes). With no, it works on any image", choices=YES_NO, default="yes"
+    ),
+    stickers: discord.Option(
+        str, "Scatter healing stickers like #MOOD and YASS (default: yes)", choices=YES_NO, default="yes"
+    ),
+    safezone: discord.Option(
+        str, "How much room stickers leave around the eyes and each other (default: medium)",
+        choices=LEVELS, default="medium",
+    ),
+    margins: discord.Option(
+        str, "How far stickers stay from the edges and corners (default: medium)",
+        choices=LEVELS, default="medium",
+    ),
 ):
     if not (image.content_type or "").startswith("image/"):
         await ctx.respond("That attachment isn't an image.", ephemeral=True)
+        return
+    if eyes == "no" and stickers == "no":
+        await ctx.respond("With eyes and stickers both off there's nothing to heal.", ephemeral=True)
         return
 
     await ctx.defer()
     try:
         data = await image.read()
         # Face detection is slow on big images and GIFs; keep it off the event loop.
-        result = await asyncio.to_thread(apply_healing, data, output_format)
+        result = await asyncio.to_thread(
+            apply_healing, data, output_format, eyes == "yes", stickers == "yes", safezone, margins
+        )
     except NoFaceFound:
-        await ctx.followup.send("Couldn't find a face in that image.")
+        hint = " Try eyes:no to put just stickers on it." if stickers == "yes" else ""
+        await ctx.followup.send(f"Couldn't find a face in that image.{hint}")
+        return
+    except NoRoomForStickers:
+        await ctx.followup.send("That image is too small for stickers. Try margins:small or safezone:small.")
         return
     except Exception as e:
         await ctx.followup.send(f"Couldn't process that image: {e}")
