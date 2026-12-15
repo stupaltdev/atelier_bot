@@ -99,6 +99,18 @@ inside skill folders, nothing else on disk.
 - Your own: `data/skills/<name>/SKILL.md` (or under `ATELIER_DATA_DIR`). Same name overrides a bundled skill.
 - `/agentadmin skills` lists what's installed. New skills apply on the next turn, no restart needed.
 
+## Logs
+
+- pi session transcripts are JSONL files: `<data_dir>/pi/sessions/<channel_id>/*.jsonl` for channel sessions and
+  `<data_dir>/jobs/<job_id>/session/*.jsonl` for background jobs. `/agentadmin reset channel:...` deletes a channel's
+  session directory. Render one with `atelier_agent/pi/node_modules/.bin/pi --export <file>`.
+- pi stderr diagnostics are kept in memory (last 40 lines, shown on process exit errors). Set `ATELIER_PI_LOG` to a
+  file path to also append them there, tagged `[channel:<id>]` or `[job:<id>]`, scrubbed of secrets and rotated once
+  at 5 MiB to `<path>.1`.
+- Chat turns abort with "the model got stuck in a repetition loop" on repeated output, and "the model hit its reasoning
+  budget" when thinking exceeds its cap. A coding worker that hits the reasoning budget is retried once with a note to
+  write files incrementally instead of drafting them in its head.
+
 ## Privacy model
 
 - Opt-in by use. Only members who used the agent have their messages stored.

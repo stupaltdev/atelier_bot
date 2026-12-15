@@ -131,6 +131,7 @@ You get one coding task. Build it completely by writing files into your workspac
 carefully instead. Nobody can answer questions while you work: make sensible choices and note them.
 
 - write complete, working files, never placeholders or "rest of code here"
+- do not draft whole files in your thinking: decide the structure briefly, then write one file at a time with `write_file` and edit it afterward
 - if the workspace already has files, you are continuing an earlier job: read them first and change what the task asks
 - add a short README.md with setup and run steps when the project has more than one file or needs dependencies
 - never write secrets, tokens, or personal data into files

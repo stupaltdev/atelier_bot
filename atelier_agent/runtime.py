@@ -23,6 +23,13 @@ MAX_JOB_THINKING_CHARS = 60_000
 JOB_CANCELLED = "the job was cancelled"
 MAX_ASSISTANT_CHARS = 3500
 MAX_THINKING_CHARS = 12_000
+PI_LOG_MAX_BYTES = 5 * 1024 * 1024
+WORKER_RETRY_NOTE = (
+    "\n\n[retry note: the previous attempt hit the reasoning limit before it could finish. "
+    "Do not draft whole files in your thinking. Decide the structure briefly, then call write_file "
+    "for one file at a time and edit it afterward. Files already in the workspace from the previous "
+    "attempt are still there; list and read them before overwriting.]"
+)
 _REPETITION_MIN_UNIT = 12
 _REPETITION_MAX_UNIT = 400
 _REPETITION_REPEATS = 4
@@ -86,6 +93,10 @@ class AgentError(Exception):
     """Message is safe to show users: no secrets."""
 
 
+class ThinkingBudgetExceeded(AgentError):
+    """The model thought past its reasoning budget instead of answering."""
+
+
 @dataclass
 class _Child:
     proc: asyncio.subprocess.Process
@@ -102,6 +113,21 @@ def _scrub(config: RuntimeConfig, text: str) -> str:
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def _append_pi_log(label: str, line: str) -> None:
+    """Append a scrubbed pi stderr line to ATELIER_PI_LOG when set, rotating once at 5 MiB."""
+    path = os.environ.get("ATELIER_PI_LOG", "").strip()
+    if not path:
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= PI_LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as f:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            f.write(f"{stamp} [{label}] {line}\n")
+    except OSError:
+        pass
 
 
 def _has_repetition_loop(text: str) -> bool:
@@ -231,23 +257,36 @@ class AgentRuntime:
             "-e",
             self.worker_tools_path,
         ]
-        child = await self._start(args, work, env, config)
-        self._jobs[job_id] = child
-        try:
-            async with asyncio.timeout(JOB_TIMEOUT):
-                return await self._prompt(
-                    child, prompt, max_chars=MAX_JOB_SUMMARY_CHARS, max_thinking=MAX_JOB_THINKING_CHARS
-                )
-        except TimeoutError:
-            raise AgentError("the job took too long") from None
-        except AgentError:
-            if job_id in self._cancelled_jobs:
-                raise AgentError(JOB_CANCELLED) from None
-            raise
-        finally:
-            self._jobs.pop(job_id, None)
-            self._cancelled_jobs.discard(job_id)
-            await self._terminate(child)
+        deadline = time.monotonic() + JOB_TIMEOUT
+        job_prompt = prompt
+        for attempt in range(2):
+            child = await self._start(args, work, env, config, label=f"job:{job_id}")
+            self._jobs[job_id] = child
+            try:
+                remaining = max(1.0, deadline - time.monotonic())
+                async with asyncio.timeout(remaining):
+                    return await self._prompt(
+                        child, job_prompt, max_chars=MAX_JOB_SUMMARY_CHARS, max_thinking=MAX_JOB_THINKING_CHARS
+                    )
+            except TimeoutError:
+                raise AgentError("the job took too long") from None
+            except ThinkingBudgetExceeded as exc:
+                if job_id in self._cancelled_jobs:
+                    raise AgentError(JOB_CANCELLED) from None
+                # Workers often draft whole files while thinking and hit the cap without looping.
+                # Retry once with a nudge to write incrementally; files from attempt one stay in the workspace.
+                if attempt == 0:
+                    job_prompt = prompt + WORKER_RETRY_NOTE
+                    continue
+                raise AgentError(str(exc)) from None
+            except AgentError:
+                if job_id in self._cancelled_jobs:
+                    raise AgentError(JOB_CANCELLED) from None
+                raise
+            finally:
+                self._jobs.pop(job_id, None)
+                self._cancelled_jobs.discard(job_id)
+                await self._terminate(child)
 
     async def cancel_job(self, job_id: int) -> bool:
         child = self._jobs.get(job_id)
@@ -439,9 +478,11 @@ class AgentRuntime:
             "-e",
             self.tools_path,
         ]
-        return await self._start(args, root / "empty", env, config)
+        return await self._start(args, root / "empty", env, config, label=f"channel:{channel_id}")
 
-    async def _start(self, args: list[str], cwd: Path, env: dict[str, str], config: RuntimeConfig) -> _Child:
+    async def _start(
+        self, args: list[str], cwd: Path, env: dict[str, str], config: RuntimeConfig, *, label: str
+    ) -> _Child:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -456,11 +497,13 @@ class AgentRuntime:
             raise AgentError(f"cannot start the agent: {exc}") from None
 
         tail: deque = deque(maxlen=40)
-        stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr, tail, config))
+        stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr, tail, config, label))
         return _Child(proc, config, 1, time.monotonic(), tail, stderr_task)
 
     @staticmethod
-    async def _drain_stderr(stream: asyncio.StreamReader, tail: deque, config: RuntimeConfig) -> None:
+    async def _drain_stderr(
+        stream: asyncio.StreamReader, tail: deque, config: RuntimeConfig, label: str
+    ) -> None:
         while True:
             line = await stream.readline()
             if not line:
@@ -468,6 +511,7 @@ class AgentRuntime:
             text = _scrub(config, line.decode("utf-8", "replace").strip()[:500])
             if text:
                 tail.append(text)
+                _append_pi_log(label, text)
 
     async def _prompt(
         self,
@@ -513,8 +557,12 @@ class AgentRuntime:
                             last_text_check = len(text_buf)
                     elif sub_type == "thinking_delta":
                         thinking_buf += delta
-                        if len(thinking_buf) > max_thinking or (
-                            len(thinking_buf) - last_thinking_check >= 64 and _has_repetition_loop(thinking_buf)
+                        if len(thinking_buf) > max_thinking:
+                            child.broken = True
+                            raise ThinkingBudgetExceeded("the model hit its reasoning budget")
+                        if (
+                            len(thinking_buf) - last_thinking_check >= 64
+                            and _has_repetition_loop(thinking_buf)
                         ):
                             child.broken = True
                             raise AgentError("the model got stuck in a reasoning loop")
