@@ -49,6 +49,19 @@ test("publishes all websites through the Pages direct-upload flow", async () => 
   const dir = tempdir();
   const originalFetch = globalThis.fetch;
   const calls: { url: string; method: string; body: unknown }[] = [];
+  const projects = "/client/v4/accounts/account/pages/projects";
+  const project = `${projects}/test-project`;
+  const methods = new Map([
+    [projects, "POST"],
+    [project, "GET"],
+    [`${project}/upload-token`, "GET"],
+    ["/client/v4/pages/assets/check-missing", "POST"],
+    ["/client/v4/pages/assets/upload", "POST"],
+    ["/client/v4/pages/assets/upsert-hashes", "POST"],
+    [`${project}/deployments`, "POST"],
+    [`${project}/domains`, "POST"],
+    [`${project}/domains/sites.example.com`, "GET"],
+  ]);
   try {
     await writeSiteFiles(dir, "demo", [
       { path: "index.html", content: "<h1>demo</h1>" },
@@ -56,19 +69,27 @@ test("publishes all websites through the Pages direct-upload flow", async () => 
     ]);
     (globalThis as unknown as { fetch: unknown }).fetch = async (url: string | URL, init: RequestInit = {}) => {
       const target = String(url);
-      calls.push({ url: target, method: init.method ?? "GET", body: init.body });
+      const path = new URL(target).pathname;
+      const method = init.method ?? "GET";
+      calls.push({ url: target, method, body: init.body });
+      const expected = methods.get(path);
+      if (!expected) return new Response(null, { status: 404, statusText: "Not Found" });
+      if (method !== expected) return new Response(null, {
+        status: 405,
+        statusText: "Method Not Allowed",
+        headers: { Allow: expected },
+      });
+      if (method === "GET") assert.equal(init.body, undefined);
+      if (path === project || path === `${project}/domains/sites.example.com`) {
+        return new Response(null, { status: 404, statusText: "Not Found" });
+      }
       let result: unknown = {};
-      if (target.endsWith("/projects/test-project")) result = { subdomain: "test-project.pages.dev" };
+      if (path === projects) result = { subdomain: "test-project.pages.dev" };
       if (target.endsWith("/upload-token")) result = { jwt: "jwt" };
       if (target.endsWith("/check-missing")) result = JSON.parse(String(init.body)).hashes;
       if (target.endsWith("/deployments")) result = { url: "https://deployment.pages.dev" };
       if (target.includes("/domains")) result = { status: "pending" };
-      return {
-        ok: true,
-        status: 200,
-        statusText: "OK",
-        json: async () => ({ success: true, result }),
-      } as Response;
+      return Response.json({ success: true, result });
     };
 
     const result = await publishWebsites(
@@ -80,6 +101,7 @@ test("publishes all websites through the Pages direct-upload flow", async () => 
     assert.equal(result.url, "https://sites.example.com/demo/");
     assert.equal(result.files, 3);
     assert.equal(result.customDomainStatus, "pending");
+    assert.deepEqual(new Set(calls.map((call) => new URL(call.url).pathname)), new Set(methods.keys()));
     const paths = calls.map((call) => `${call.method} ${call.url}`);
     assert.ok(paths.some((path) => path.endsWith("/upload-token")));
     assert.ok(paths.some((path) => path.endsWith("/pages/assets/check-missing")));

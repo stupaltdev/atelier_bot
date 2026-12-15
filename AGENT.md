@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `start_coding_task` (background coding jobs, below), and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or shell access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -51,7 +51,7 @@ Ask Nib for a download (for example, a code file, text file, SVG, or a file from
 Nib uses `send_file` to attach it to its reply in the current channel, with or without reply text.
 It can attach up to 10 files per turn, with an 8 MiB limit per file and 8 MiB total.
 
-## Background coding jobs
+## Background jobs
 
 When someone asks for code bigger than a quick snippet, Nib calls `start_coding_task` and replies that it's on it.
 After that turn, the bot starts a separate `pi` worker process for the job, outside the channel's lock. Nib keeps
@@ -66,6 +66,13 @@ so a follow-up ("add X to that") can pass `continue_job` and start from the earl
 - At most 2 jobs run at once, one per turn, each up to 20 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
 - A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
+
+Website builds work the same way. For a new site or a full rework, Nib calls `start_website_task` with the site name
+and a brief. The worker starts from a copy of the saved site, if one exists. When the job succeeds, its workspace
+replaces `<data_dir>/websites/<name>`, so a failed or cancelled job leaves the saved site unchanged. The reply has no
+attachments. Publishing stays separate: Nib publishes only when someone asks for a live link. While a website job
+runs, `create_website` and `update_website_file` refuse to touch that site. Small edits still use
+`update_website_file` directly.
 
 ## Website publishing
 

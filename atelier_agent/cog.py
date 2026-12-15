@@ -3,6 +3,7 @@ import base64
 import io
 import os
 import re
+import shutil
 import time
 import zipfile
 from collections import OrderedDict
@@ -25,7 +26,7 @@ from .prompt import (
     format_reply,
     speaker_label,
 )
-from .runtime import AgentError, AgentRuntime, RuntimeConfig
+from .runtime import JOB_CANCELLED, AgentError, AgentRuntime, RuntimeConfig
 from .store import MAX_ACTIVE_JOBS, CodingJob, PendingFile, PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
@@ -463,6 +464,39 @@ def _launch_job(job: CodingJob, trigger: discord.Message, author, config: Runtim
     task.add_done_callback(_job_tasks.discard)
 
 
+def _job_label(job: CodingJob) -> str:
+    return f"website job #{job.id}: {job.site_name}" if job.site_name else f"coding job #{job.id}: {job.title}"
+
+
+def _site_dir(data_dir: str, name: str) -> Path:
+    return Path(data_dir) / "websites" / name
+
+
+def _workspace_names(job: CodingJob, data_dir: str) -> list[str]:
+    root = AgentRuntime.job_workspace(data_dir, job.id)
+    if not root.is_dir():
+        return []
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def _install_site(job: CodingJob, data_dir: str) -> None:
+    """Swap the finished workspace in as the saved site, so a failed job never leaves a half-built site behind."""
+    work = AgentRuntime.job_workspace(data_dir, job.id)
+    if not (work / "index.html").is_file():
+        raise ValueError("the worker didn't write an index.html")
+    target = _site_dir(data_dir, job.site_name)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = work.parent / "site"
+    previous = work.parent / "previous-site"
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(previous, ignore_errors=True)
+    shutil.copytree(work, staging, symlinks=False)
+    if target.exists():
+        target.rename(previous)
+    staging.rename(target)
+    shutil.rmtree(previous, ignore_errors=True)
+
+
 def _job_slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "files"
 
@@ -507,41 +541,69 @@ async def _deliver_job(job: CodingJob, trigger: discord.Message, author, text: s
 
 async def _run_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
     requester = speaker_label(_discord_name(author), author.id, author.name)
+    kind = "website job" if job.site_name else "coding job"
+    if job.site_name:
+        base = _site_dir(config.data_dir, job.site_name)
+        base = base if base.is_dir() else None
+    else:
+        base = AgentRuntime.job_workspace(config.data_dir, job.base_job_id) if job.base_job_id else None
     prompt = build_worker_prompt(
-        job.title, job.task, requester, getattr(trigger.channel, "name", None) or "unknown", job.base_job_id
+        job.title,
+        job.task,
+        requester,
+        getattr(trigger.channel, "name", None) or "unknown",
+        job.base_job_id,
+        site=job.site_name,
+        site_exists=base is not None,
     )
     try:
-        summary = await runtime.run_job(job.id, config, prompt, job.base_job_id)
+        summary = await runtime.run_job(job.id, config, prompt, base)
         status = "done"
     except AgentError as e:
         summary = str(e)
-        status = "cancelled" if summary == "the coding job was cancelled" else "failed"
+        status = "cancelled" if summary == JOB_CANCELLED else "failed"
     except Exception as e:
-        print(f"atelier agent: coding job {job.id} crashed: {e!r}")
-        summary, status = "the coding job crashed", "failed"
+        print(f"atelier agent: {kind} {job.id} crashed: {e!r}")
+        summary, status = f"the {kind} crashed", "failed"
     summary = _strip_no_reply(summary)
+    files: list[tuple[str, bytes]] = []
+    files_note = ""
     try:
-        files, names, files_note = await asyncio.to_thread(_pack_job_files, job, config.data_dir)
-    except OSError as e:
-        print(f"atelier agent: coding job {job.id} files unreadable: {e!r}")
-        files, names, files_note = [], [], "couldn't read the files"
+        if job.site_name:
+            names = await asyncio.to_thread(_workspace_names, job, config.data_dir)
+            if status == "done":
+                await asyncio.to_thread(_install_site, job, config.data_dir)
+        else:
+            files, names, files_note = await asyncio.to_thread(_pack_job_files, job, config.data_dir)
+    except (OSError, ValueError) as e:
+        print(f"atelier agent: {kind} {job.id} files: {e!r}")
+        names = []
+        if job.site_name and status == "done":
+            summary, status = str(e) if isinstance(e, ValueError) else "couldn't save the site", "failed"
+        else:
+            files_note = "couldn't read the files"
     store.finish_job(job.id, status, summary)
 
-    header = f"-# coding job #{job.id}: {job.title}"
+    header = f"-# {_job_label(job)}"
     if status == "done":
         body = summary or "done"
+        if job.site_name:
+            body += f"\n-# saved as `{job.site_name}`, ask me to publish it for a live link"
     else:
-        body = "cancelled that coding job" if status == "cancelled" else f"that coding job failed: {summary}"
+        body = f"cancelled that {kind}" if status == "cancelled" else f"that {kind} failed: {summary}"
         if files:
             body += "\nhere's what it wrote before stopping"
+        elif job.site_name and base is not None:
+            body += "\nthe saved site is unchanged"
     text = "\n".join(part for part in (header, body, files_note and f"-# {files_note}") if part)
     try:
         await _deliver_job(job, trigger, author, text, files)
     except discord.HTTPException as e:
-        print(f"atelier agent: coding job {job.id} reply failed: {e!r}")
+        print(f"atelier agent: {kind} {job.id} reply failed: {e!r}")
 
     listed = ", ".join(names[:8]) + (f" (+{len(names) - 8} more)" if len(names) > 8 else "")
-    note = f'#{job.id} "{job.title}" for {requester}: {status}. {summary[:400]}'
+    what = f'website "{job.site_name}"' if job.site_name else f'"{job.title}"'
+    note = f"#{job.id} {what} for {requester}: {status}. {summary[:400]}"
     if listed:
         note += f" files: {listed}"
     notes = _job_notes.setdefault(trigger.channel.id, [])
@@ -555,7 +617,7 @@ async def _report_interrupted_jobs() -> None:
         channel = _bot.get_channel(job.channel_id)
         if channel is None or job.requester_id is None:
             continue
-        text = f"-# coding job #{job.id}: {job.title}\ni got restarted mid job so that one got cut off, ask again"
+        text = f"-# {_job_label(job)}\ni got restarted mid job so that one got cut off, ask again"
         try:
             trigger = await channel.fetch_message(job.trigger_message_id)
             await trigger.reply(text, allowed_mentions=NO_MENTIONS)
@@ -928,34 +990,35 @@ def setup(bot: discord.Bot) -> None:
             ephemeral=True,
         )
 
-    @agent_group.command(name="jobs", description="List running coding jobs")
+    @agent_group.command(name="jobs", description="List running background jobs")
     async def agent_jobs(ctx: discord.ApplicationContext):
         active = store.active_jobs()
         if not active:
-            await ctx.respond("no coding jobs running", ephemeral=True)
+            await ctx.respond("no background jobs running", ephemeral=True)
             return
         now = int(time.time())
-        lines = [f"{len(active)}/{MAX_ACTIVE_JOBS} coding jobs running:"]
+        lines = [f"{len(active)}/{MAX_ACTIVE_JOBS} background jobs running:"]
         for job in active:
             minutes = max(0, now - (job.started_at or now)) // 60
-            lines.append(f"**#{job.id}** {job.title} for <@{job.requester_id}> in <#{job.channel_id}>, {minutes}m in")
+            what = f"website `{job.site_name}`" if job.site_name else job.title
+            lines.append(f"**#{job.id}** {what} for <@{job.requester_id}> in <#{job.channel_id}>, {minutes}m in")
         await ctx.respond("\n".join(lines)[:2000], ephemeral=True)
 
-    @agent_group.command(name="canceljob", description="Cancel a coding job you started")
+    @agent_group.command(name="canceljob", description="Cancel a background job you started")
     async def agent_canceljob(
         ctx: discord.ApplicationContext,
         job_id: discord.Option(int, "Job number from /agent jobs", name="id", min_value=1),
     ):
         job = store.get_job(job_id)
         if job is None or job.status != "running":
-            await ctx.respond(f"no running coding job #{job_id}", ephemeral=True)
+            await ctx.respond(f"no running job #{job_id}", ephemeral=True)
             return
         if job.requester_id != ctx.author.id and not await _is_admin(ctx.author):
             await ctx.respond("only the person who asked (or an admin) can cancel it", ephemeral=True)
             return
         cancelled = await runtime.cancel_job(job_id)
         await ctx.respond(
-            f"cancelling coding job #{job_id}" if cancelled else f"coding job #{job_id} isn't running here",
+            f"cancelling job #{job_id}" if cancelled else f"job #{job_id} isn't running here",
             ephemeral=True,
         )
 

@@ -111,7 +111,8 @@ CREATE TABLE IF NOT EXISTS coding_jobs (
   summary TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   started_at INTEGER,
-  finished_at INTEGER
+  finished_at INTEGER,
+  site_name TEXT
 );
 CREATE INDEX IF NOT EXISTS coding_jobs_status ON coding_jobs(status, channel_id);
 CREATE TABLE IF NOT EXISTS agent_admins (
@@ -179,7 +180,7 @@ class PendingReaction:
 MAX_ACTIVE_JOBS = 2
 _JOB_COLUMNS = (
     "id, guild_id, channel_id, title, task, base_job_id, status, requester_id, trigger_message_id, summary,"
-    " created_at, started_at, finished_at"
+    " created_at, started_at, finished_at, site_name"
 )
 
 
@@ -198,6 +199,7 @@ class CodingJob:
     created_at: int
     started_at: int | None
     finished_at: int | None
+    site_name: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -216,6 +218,9 @@ class Store:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute("PRAGMA foreign_keys=ON")
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(coding_jobs)")}
+            if columns and "site_name" not in columns:
+                self._db.execute("ALTER TABLE coding_jobs ADD COLUMN site_name TEXT")
             self._db.executescript(SCHEMA + FTS_TRIGGERS)
             self._db.commit()
 
