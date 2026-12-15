@@ -323,7 +323,6 @@ export async function publishWebsites(
   const tokenResult = await cfFetch<{ jwt?: string }>(
     config,
     `/accounts/${config.accountId}/pages/projects/${encodeURIComponent(config.projectName)}/upload-token`,
-    { method: "POST", body: "{}" },
   );
   const jwt = tokenResult?.jwt;
   if (!jwt) throw new Error("Cloudflare did not return a Pages upload token");
