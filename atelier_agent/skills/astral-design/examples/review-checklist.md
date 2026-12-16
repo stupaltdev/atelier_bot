@@ -8,7 +8,8 @@ Use applicable checks. Keep evidence for a review, and flag anything unverified.
 - [ ] A new design has a recognisable composition even with the title covered. A change of nouns and colours would require rethinking the layout.
 - [ ] The desktop opening, described as one plain layout sentence, is not title-left/art-right, centred title over a picture, or hero → fact strip → cards → CTA.
 - [ ] At thumbnail size the eye finds the subject or main task. At reading size the order and grouping are clear.
-- [ ] Close inspection rewards attention through specific lettering, imagery, material, data alignment or interaction. The visual idea develops in a later section or state.
+- [ ] The work is large enough to inspect on a phone. Important details survive the crop.
+- [ ] Each section has a distinct purpose. Headings use one style. Captions, controls and responses add information rather than repeating it.
 - [ ] Supporting areas give the focal point room. Effects, labels and controls earn their place. No fake claims, filler or prompt fragments.
 - [ ] Real data, long labels and meaningful empty and error states fit. Comparisons use equivalent starting conditions.
 

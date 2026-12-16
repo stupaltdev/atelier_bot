@@ -18,7 +18,9 @@ Preserve requested aesthetics, existing product conventions and the intent of th
 | Invented claims, decorative metrics, implementation details or prompt fragments | Use real content, label demo data and cut filler |
 | A phone layout that hides the best part or stacks every desktop region in order | Recompose the focal point and bring the task into reach |
 | A row of four equal fact boxes (when/where/who/how) under the hero | Set the facts in the composition itself, as a ticket, label or sentence, or give the single most important one real scale |
-| Tiny uppercase tracked mono labels above every heading | Drop them, or keep one where it carries real information |
+| A coloured eyebrow, decorative byline or technical caption such as "Sheet 04" or "two inks" | Remove it. If the visitor can actually change inks, label the control instead |
+| "Three cuts, all square." with an italic blue punchline | Use "Typefaces" in one style, or go straight to the named specimens |
+| "A pretend feeding" above "Give him a stir?" above a feed button | Keep "Feed Gerald" and show the starter rise. Retain explicit simulation warnings where someone could mistake a demo for a real transaction |
 | A cute face, blush and sparkles on an object | Find the object's own character: its wear, label, contents, the way it is used |
 | Pill buttons with a hard offset shadow, bento cards and big-number cards as the whole vocabulary | Derive controls and panels from the chosen artefact or material |
 | The signature visual only exists after JS runs | Write it into markup; JS can animate or swap it |

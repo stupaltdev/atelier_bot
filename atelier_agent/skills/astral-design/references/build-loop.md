@@ -45,6 +45,10 @@ If the tool returns **only text**, use the measurements and read the HTML, SVG a
 
 ## 5. Revise the cause and recapture
 
+Read the whole page as plain text, including below the fold and the responses in scripts. Cut repeated facts, decorative introductions and explanations of obvious actions. Drop entire sections that only retell the opening. Check every heading for split styling and stray coloured labels. Keep useful instructions, accessible names and feedback.
+
+Inspect the edges of the actual work on both screens, even when `overflow_x` is false. Can you see the distinguishing features? If the phone loses them, reframe the image or change the layout. Spend any remaining pass on the strongest idea rather than adding another section.
+
 Keep what works. Fix concrete issues within the brief. For a new design or requested restyle, change composition if the idea is missing. Translate the observation into a specific edit, for example
 
 | Observation | Possible edit |

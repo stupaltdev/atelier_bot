@@ -2,7 +2,7 @@
 name: astral-design
 description: "Frontend design, implementation and visual review for websites, apps, tools and other visible interfaces. Give each brief its own composition, art direction and crafted details. Check usability and responsive layouts with render_screenshot."
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
   derived-from: "no-slop-ui 0.8.3 (MIT, Leo Stehlik)"
 ---
 # Astral Design
@@ -16,11 +16,11 @@ Load the [build loop](references/build-loop.md) with `load_skill("astral-design"
 ## Before writing a new design
 
 1. **Find the hook.** Who is here, what should they see, feel or do first, and what detail belongs specifically to this brief? Look at the actual content and assets. A typeface name, a place and a product can call for very different interpretations. Use context to resolve ambiguity. Background workers make a reasonable choice.
-2. **Write three thumbnails before any file.** One line each in your working notes, never on the page. Change the dominant shape, where the eye starts and how the next thing is discovered. Colour swaps count as the same layout. Make at least one an **artefact from the subject's world** that the page becomes: a recipe card, a setlist, a herbarium plate, a seed packet, a transit map, a ticket stub, a museum label. Pick the most arresting one that makes the task clear on a phone. Build only the winner.
+2. **Imagine three thumbnails.** One line each privately. Change the dominant shape, the medium and what the visitor can do. Try one with no introduction at all. A visitor might play the opening bars of a score, change the text of a type specimen or follow a river downstream. Pick the most arresting idea that still works on a phone. Build only the winner.
 3. **Reject the interchangeable draft.** Hide the logo and replace the nouns. Could this still be a portfolio, a menu AND a joke page? On an open expressive brief these openings are the template, not a concept: a headline block on the left with artwork on the right, a centred headline over a picture, or hero → fact strip → card grid → CTA band → footer. Saying you avoided them does not count; the first 1200px screenshot decides. Instead make the drawing the entire space, open directly on the collection, set the words inside the subject or build the artefact. Watch for cream paper, tiny uppercase mono eyebrows, arbitrary numbering, cartoon faces on objects and ruled rows travelling together from brief to brief.
-4. **Commit to the visual idea.** Decide how it shapes the opening, a later section or state, and a small interaction or detail. Spend implementation effort on those decisions before adding supporting sections. If prior designs or multiple variants are in context, deliberately change the composition, visual medium and reading path between independent concepts. Preserve continuity within a product.
+4. **Build the smallest complete experience.** A personal site might need one image, a sentence and a response. A shop might open directly on the products. Give the main attraction enough room to inspect it on both screens. Stop when the request is satisfied. Add a section only if it answers a different question or supports a distinct task.
 
-**Website workers, start writing as soon as you pick a direction.** Put code directly into `write_file`, one file per call. Draw intricate artwork in a separate local SVG if helpful. Refine it in place with `edit_file`. Save the budget for polish by writing markup and path coordinates only once.
+**Website workers, start writing as soon as you pick a direction.** Put code directly into `write_file`, one file per call. Refine it in place with `edit_file`.
 
 ## Match the amount of expression to the moment
 
@@ -29,6 +29,13 @@ Load the [build loop](references/build-loop.md) with `load_skill("astral-design"
 - **Operational** — queues, admin, forms, finance. Lead with the decision and the data. Make the standout feature the ease of finding, comparing or correcting something. Invest in alignment, legibility, meaningful data graphics, selection and recovery. Keep ornament clear of the work.
 
 A shop window can be exuberant and its checkout quiet. Let the user's direction and the current task decide.
+
+## Decide what needs words
+
+- Give each fact one home. If the hours are on the shop sign, skip the paragraph repeating them. Repeat information only when it serves a new purpose, such as confirming an order. A button can stand alone without a coloured label, question and explanation above it.
+- Spend creativity on the response. Let the visitor's choice change the work itself. A character might recall a detail from its story; a product preview can show the exact combination going into the order. Skip commentary that merely narrates a click.
+- Give each heading one job and one style. Name the content in words a visitor would use, or omit the visible heading if the content already introduces itself. No slogan in two halves, second line in accent italics, highlighted last word or arbitrary colour change. Keep semantic headings for navigation.
+- Keep labels for inputs, distinctions people need to make, real status and safety. Delete ornamental captions, invented issue numbers, production notes and descriptions of visible effects, even in a design inspired by print. Put colour in the work itself.
 
 ## Give it finish
 
@@ -42,5 +49,5 @@ A shop window can be exuberant and its checkout quiet. Let the user's direction 
 
 - Set prose around 16px or larger, 55–70 characters per line for long reading, compact data 14px+, metadata 12px+. Check font fallbacks and long labels. Preserve contrast, semantic headings, keyboard access, visible focus and generous touch targets. Use text as well as colour for status.
 - Recompose for 390×844. Keep both the signature and the essential content in reach. Change the crop, order, axis or interaction where needed. Keep meaningful DOM order. Provide touch and keyboard equivalents for hover, a complete still frame and reduced motion.
-- Nib website jobs use plain HTML, CSS and JS, relative paths and text files. Use supplied assets when available, otherwise draw with inline or local SVG and CSS. Signature artwork and lettering live in the HTML/SVG markup; JS only animates or re-sets them, so the first frame is complete without it. A site may link one or two families from Google Fonts or Bunny Fonts with a close local fallback; screenshots show the fallback. For other stacks follow the project and [stack recipes](references/stack-recipes.md). Existing publishing rules apply.
+- Nib website jobs use plain HTML, CSS and JS, relative paths and text files. Start with supplied assets and real content. Choose the medium that suits the work; a strong sequence of images or words may need no illustration. Make the first frame complete without JS. A site may link one or two families from Google Fonts or Bunny Fonts with a close local fallback; screenshots show the fallback. For other stacks follow the project and [stack recipes](references/stack-recipes.md). Existing publishing rules apply.
 - **Review before finishing.** Call `render_screenshot` twice in succession, at 1200×900 and 390×844, before refining either layout. Inspect available images and measurements. Then describe the desktop opening in one plain sentence of layout, such as "big title left, illustration right, button below". If that sentence matches a template from step 3 on an open expressive brief, rebuild the opening before polishing anything else. A generic composition is as serious as clipping. Revise concrete defects and recapture, up to three rounds. Check the main action and recovery. Follow the [review checklist](examples/review-checklist.md) and report only what you verified. Measurements alone cannot establish visual quality or JS behaviour.
