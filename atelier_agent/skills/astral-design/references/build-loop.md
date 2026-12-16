@@ -21,7 +21,7 @@ Keep this internal. Build one direction. In a website workspace, call `write_fil
 
 ## 3. Capture both sizes each round
 
-Use `render_screenshot` with `width: 1200, height: 900` and `width: 390, height: 844`. Supply `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Check `full_page: true` for the rhythm below the fold (up to 4000px). Use `color_scheme: "dark"` for supported dark themes. Check 360, 768 and either side of a breakpoint where tracks, order or visibility change significantly.
+Capture the same revision twice with `render_screenshot`, first at `width: 1200, height: 900`, then immediately at `width: 390, height: 844`. Use `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Inspect both openings before zooming in on an individual detail. Check `full_page: true` for the rhythm below the fold (up to 4000px). Use `color_scheme: "dark"` for supported dark themes. Check 360, 768 and either side of a breakpoint where tracks, order or visibility change significantly.
 
 The offline Blitz renderer reads local assets under the site subpath. Remote fonts and images cannot load, `float` behaves like a block and JS never runs. A fallback font can change line breaks. Check source before attributing a rendering difference to the live site.
 
@@ -49,7 +49,7 @@ Keep what works. Fix concrete issues within the brief. For a new design or reque
 | Header and values collide | Put labels and values on the same explicit grid tracks and reset spans at the narrow breakpoint |
 | Action disappears below a long list | Bring detail into view on selection, move focus to its heading and offer a return to the selected item |
 
-Compare the same content, filters, selection, scroll position and viewport. Recheck both sizes after edits. Stop after three rounds and identify remaining issues.
+Compare the same content, filters, selection, scroll position and viewport. Group fixes for both sizes into one pass. Use targeted `edit_file` calls to preserve finished artwork. When a small detail needs adjustment, edit its group or shared style instead of regenerating the document. Recheck both sizes after edits. Stop after three rounds and identify remaining issues.
 
 ## 6. Verify and report
 
