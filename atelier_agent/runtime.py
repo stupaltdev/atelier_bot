@@ -28,7 +28,7 @@ MAINTENANCE_URGENT_SECONDS = 2.0
 STATS_FALLBACK_TURNS = 8
 TURN_TIMEOUT = 120
 REACTION_TIMEOUT = 30
-JOB_TIMEOUT = 20 * 60
+JOB_TIMEOUT = 30 * 60
 MAX_JOB_SUMMARY_CHARS = 6000
 # Workers draft whole files while thinking, so a single message can think far longer than a chat turn.
 MAX_JOB_THINKING_CHARS = 60_000
@@ -48,10 +48,11 @@ _REPETITION_REPEATS = 4
 _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
-# -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell"
-# Coding workers write files in their own job workspace, can research/load skills, and can render static HTML/CSS screenshots; they cannot run code.
-WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot"
+# -t is the only way to keep the Atelier tools as the active set. `builtin:codemode` is loaded
+# explicitly so sandboxed QuickJS tool-batching scripts are available alongside our tools.
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
+# Coding workers write files in their own job workspace, can research/load skills, render static HTML/CSS screenshots, and batch those tools via codemode; they cannot run or install project code.
+WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,codemode"
 BASE_FLAGS = [
     "--mode",
     "rpc",
@@ -59,6 +60,8 @@ BASE_FLAGS = [
     "low",
     "-nbt",
     "-ne",
+    "-e",
+    "builtin:codemode",
     "-ns",
     "-np",
     "-nc",

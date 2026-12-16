@@ -2,7 +2,7 @@
 
 ## 1. Decide briefly
 
-For a new design, compare three distinct compositions privately as described in the skill. Limit planning to a few lines. For a review or small fix, start with the current design and the requested change. Use the brief to answer these questions as you work.
+For an app, trace the shortest path from first choice to outcome. For expressive work compare three compositions. Limit planning to a few lines. For a review or small fix, start with the current design and the requested change. Use the brief to answer these questions as you work.
 
 - Audience, main action or experience, real content that must be visible first.
 - What dominates the opening, how the eye moves and what changes next. Which decision makes this unmistakably about this subject?
@@ -17,11 +17,12 @@ Keep this internal. Build one direction. In a website workspace, call `write_fil
 - Start with the real content and the most important visual or working control. Give it space in layout. Make the next section or state feel connected. Test the shape of actual words, including a long label.
 - Choose intrinsic flow, flex, grid, a scene with its own coordinates or a combination. Align comparable values on shared tracks. Reserve space for art, transforms and sticky controls. Let text reflow and keep touch targets around 44px. Avoid fixed heights that clip content.
 - Use local assets and relative paths. Render a complete, meaningful first frame in HTML/CSS/SVG. Keep functional controls and text outside decorative layers. Provide accessible names, hide purely decorative art from assistive technology and keep it from intercepting input.
+- Keep the implementation compact and proportional to the brief. Prefer a single straightforward data array, event delegation and concise CSS over verbose boilerplate, repetitive per-item markup or oversized scripts.
 - In a worker, read back the ends of long generated files with `read_file` (use `offset` for long files). Remove duplicate or truncated fragments. Check for a second script include, content after `</html>`, unclosed comments and stray closing braces. The static preview can look fine with broken JS.
 
-## 3. Capture both sizes each round
+## 3. Capture proportionally
 
-Capture the same revision twice with `render_screenshot`, first at `width: 1200, height: 900`, then immediately at `width: 390, height: 844`. Use `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Inspect both openings before zooming in on an individual detail. Check `full_page: true` for the rhythm below the fold (up to 4000px). Use `color_scheme: "dark"` for supported dark themes. Check 360, 768 and either side of a breakpoint where tracks, order or visibility change significantly.
+Start with two mandatory `render_screenshot` captures of the same revision: `width: 1200, height: 900`, then `width: 390, height: 844`. Use `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Inspect both openings before refining anything. Use `full_page: true` (up to 4000px) only when there is meaningful content below the fold to inspect, and `color_scheme: "dark"` only for supported dark themes. After that, recapture only the specific viewport or state needed to verify a concrete fix or a genuinely risky breakpoint—skip exhaustive sweeps across every screen width and every temporary state file.
 
 The offline Blitz renderer reads local assets under the site subpath. JS never runs and remote fonts and images never load, so a fallback font can change line breaks. It renders gradients (including conic), `clip-path`, `mask-image`, `mix-blend-mode`, `filter: blur()`/`drop-shadow()`, transforms, `box-shadow`, `text-shadow`, `background-clip: text`, local `@font-face` and SVG paths, gradients and patterns. It does **not** render these, even though browsers do:
 

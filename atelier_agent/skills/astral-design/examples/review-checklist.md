@@ -32,7 +32,7 @@ Use applicable checks. Keep evidence for a review, and flag anything unverified.
 
 - [ ] Rendered at 1200×900 and 390×844. Reviewed images where available and recorded what measurements alone could establish.
 - [ ] The phone retains the defining visual or interaction and meets its first-viewport target.
-- [ ] Checked narrow and tablet layouts and critical breakpoint transitions.
+- [ ] Checked additional breakpoints only where tracks, order or visibility actually change.
 - [ ] No unintended horizontal scrolling, clipping or text collisions. Investigated any renderer warnings.
 
 ## Verdict for reviews
