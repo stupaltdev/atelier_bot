@@ -248,6 +248,17 @@ class ConcurrencyAndAutoPublishTests(unittest.IsolatedAsyncioTestCase):
         self.store._db.close()
         self._tmp.cleanup()
 
+    def test_channel_shell_directory_is_private_and_not_exposed_as_a_worker_tool(self):
+        shell_dir = self.data_dir / "shell"
+        shell_dir.mkdir(mode=0o755)
+        for channel_id in (1, None):
+            env = self.runtime._channel_env(self.config, self.data_dir, channel_id=channel_id)
+            self.assertEqual(Path(env["ATELIER_SHELL_DIR"]), shell_dir)
+        if os.name == "posix":
+            self.assertEqual(shell_dir.stat().st_mode & 0o777, 0o700)
+        self.assertIn("run_shell", runtime_mod.ATELIER_TOOLS.split(","))
+        self.assertNotIn("run_shell", runtime_mod.WORKER_TOOLS.split(","))
+
     def _make_channel(self, cid: int = 500):
         channel = MagicMock()
         channel.id = cid
