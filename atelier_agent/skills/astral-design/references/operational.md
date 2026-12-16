@@ -16,12 +16,12 @@ Defaults for dashboards, admin consoles, finance, clinical and other work screen
 
 ## Where character comes from
 
-Operational screens get no structural exception by default. Make them distinctive with:
+Match the layout to the work. A comparison benefits from shared columns, a single decision can fit in one narrow flow, and a spatial task may start on a map. Make the key relation easy to see with details like these.
 
 - Tabular figures, right-aligned signed amounts and shared decimal alignment.
 - A selected row whose rule extends through the gutter to the detail panel it controls.
 - Section numbers hanging into a reserved margin, as on printed stationery.
-- A restrained three-ink palette derived from the organisation (paper, ink, one status accent).
+- Restrained brand colours with distinct, labelled status treatments.
 
 ## Patterns
 

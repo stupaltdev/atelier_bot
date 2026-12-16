@@ -42,6 +42,7 @@ _SKIP_ID_TAGS = frozenset(
 )
 _LANDMARK_TAGS = frozenset({"header", "nav", "main", "footer", "h1", "h2"})
 _BAD_PATH_CHARS = re.compile(r'[\x00-\x1f<>:"|?*]')
+_REMOTE_LINK_RE = re.compile(r"""<link\b[^>]*\bhref\s*=\s*["']?\s*(?:https?:)?//[^>]*>""", re.IGNORECASE)
 _SVG_START_RE = re.compile(r"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]", re.IGNORECASE)
 
 
@@ -399,7 +400,7 @@ def render_screenshot(
     if len(html.encode("utf-8")) > MAX_HTML_BYTES:
         raise ValueError(f"html exceeds {MAX_HTML_BYTES} bytes")
 
-    markup = _wrap_svg_if_needed(html, is_svg_file=entry_rel.lower().endswith(".svg"))
+    markup = _REMOTE_LINK_RE.sub("", _wrap_svg_if_needed(html, is_svg_file=entry_rel.lower().endswith(".svg")))
     base_url = f"http://site.local{SITE_PREFIX}{entry_rel}"
 
     def render(render_height: int | None) -> bytes:

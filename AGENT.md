@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `codemode` (sandboxed QuickJS tool batching), `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -76,10 +76,11 @@ Anything nested or bigger goes as one zip, within 8 MiB. Nib hears about the fin
 so a follow-up ("add X to that") can pass `continue_job` and start from the earlier job's files.
 
 - Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search`,
-  `web_fetch`, `load_skill`, and `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`).
-  They cannot run, install, or execute code, and every path stays inside the job's workspace,
+  `web_fetch`, `load_skill`, `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`),
+  and `codemode` (sandboxed QuickJS tool batching).
+  They cannot run, install, or execute project code, and every path stays inside the job's workspace,
   `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
-- At most 5 jobs run at once, one per turn, each up to 20 minutes.
+- At most 5 jobs run at once, one per turn, each up to 30 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
 - A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
 

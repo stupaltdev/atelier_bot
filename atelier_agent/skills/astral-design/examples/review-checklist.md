@@ -1,59 +1,42 @@
 # Astral Design Review Checklist
 
-Apply the checks relevant to this surface. Record untested behaviour separately.
+Use applicable checks. Keep evidence for a review, and flag anything unverified.
 
-## Product fit
+## Purpose and character
 
-- [ ] Primary action and primary information are named, and both appear in the first viewport.
-- [ ] The register (operational, structured, expressive) is stated and fits the product.
-- [ ] Existing components and recognisable product cues are preserved.
-- [ ] The cue is a concrete reference, carried into a second state or screen.
-- [ ] Nothing invents decorative metrics, charts, badges or activity.
-- [ ] The screen works with real data, long labels, empty and error states.
-- [ ] Comparisons use the same data, order, filters, selection, scroll and viewport.
+- [ ] The opening delivers the experience or decision the user asked for. Existing product cues and necessary behaviour survive.
+- [ ] A new design has a recognisable composition even with the title covered. A change of nouns and colours would require rethinking the layout.
+- [ ] The desktop opening, described as one plain layout sentence, is not title-left/art-right, centred title over a picture, or hero → fact strip → cards → CTA.
+- [ ] At thumbnail size the eye finds the subject or main task. At reading size the order and grouping are clear.
+- [ ] The work is large enough to inspect on a phone. Important details survive the crop.
+- [ ] Each section has a distinct purpose. Headings use one style. Captions, controls and responses add information rather than repeating it.
+- [ ] Supporting areas give the focal point room. Effects, labels and controls earn their place. No fake claims, filler or prompt fragments.
+- [ ] Real data, long labels and meaningful empty and error states fit. Comparisons use equivalent starting conditions.
 
-## Structure
+## Structure, type and colour
 
-- [ ] Grid regions use explicit `grid-column` lines on a 12-column grid.
-- [ ] Spacing follows the 8px rhythm.
-- [ ] Headers align to their data; actions align to the fields they submit.
-- [ ] Cards appear only for repeated items, modals or framed tools.
-- [ ] At most one structural exception, with a stated purpose, overlapping no text or controls.
-- [ ] Controls have both minimum and maximum dimensions; no square growth at column changes.
-- [ ] No dead space from fixed heights or `100vh`.
-
-## Type and colour
-
-- [ ] Body 16px+, data 14px+, metadata 12px+; critical values weight 500 to 700.
-- [ ] The rendered font matches the intended family and weight.
-- [ ] Palette comes from tokens, `colour-palettes.md` or the cue; contrast checked in every theme.
-- [ ] Selected states and primary actions are visually distinct.
+- [ ] Related edges align. Headings match data tracks. Overlaps have reserved space clear of text, controls and focus.
+- [ ] Text reflows, controls stay usable and content height fits the task.
+- [ ] Prose 16px+, compact data 14px+, metadata 12px+. Check actual font weight, fallback and line breaks.
+- [ ] Text and controls meet contrast needs in every supported theme. Colour has a consistent role. Selection and action are distinct.
 
 ## Interaction
 
-- [ ] Main action and a recovery path tried; visible result and state agree.
-- [ ] One primary action per selection.
-- [ ] Selected, disabled, empty, loading and error states keep stable dimensions.
-- [ ] Keyboard, focus and touch work; a vertical swipe on a horizontal control still scrolls.
-- [ ] On stacked mobile layouts, selection reaches the detail and there is a way back.
-- [ ] Simulated actions are labelled and have no external effects.
+- [ ] Main action and recovery work. Feedback matches the result. Simulations are labelled.
+- [ ] Selected, disabled, empty, loading and error states preserve orientation.
+- [ ] Keyboard, focus and touch work. A vertical swipe on a horizontal control still scrolls.
+- [ ] A phone user can reach detail and return to the selected item.
+- [ ] The static frame is complete. Motion serves the experience and respects reduced motion.
 
-## Responsive
+## Responsive evidence
 
-- [ ] Screenshots reviewed at 1200 and 390px.
-- [ ] Mobile has its own order and meets a measured first-viewport target.
-- [ ] Checked at 360, 768 and either side of each added breakpoint.
-- [ ] Visible text rectangles are disjoint; no horizontal overflow.
+- [ ] Rendered at 1200×900 and 390×844. Reviewed images where available and recorded what measurements alone could establish.
+- [ ] The phone retains the defining visual or interaction and meets its first-viewport target.
+- [ ] Checked additional breakpoints only where tracks, order or visibility actually change.
+- [ ] No unintended horizontal scrolling, clipping or text collisions. Investigated any renderer warnings.
 
-## Clean
+## Verdict for reviews
 
-- [ ] No hero, eyebrow labels, decorative copy, gradients, glow, heavy shadows, pills or stock icons.
-- [ ] No duplicated metadata, repeated counts or prompt fragments.
-- [ ] No middle dots or em dashes as separators in new copy.
-- [ ] Motion is 100 to 200ms opacity or colour only.
-
-## Verdict
-
-- **PASS**: the task works and applicable checks have evidence.
-- **REVISE**: a check fails or a critical interaction is unverified. Name the smallest mechanical change.
-- **ESCALATE**: a consequential product decision cannot be resolved from the brief or project.
+- **PASS** when applicable checks have evidence.
+- **REVISE** when a check fails or a critical behaviour is unverified. Name a specific fix or missing check.
+- **ESCALATE** when a consequential product decision needs information beyond the brief and project.

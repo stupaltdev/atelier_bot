@@ -36,7 +36,7 @@ Good fit: pool dashboards, service status pages, admin consoles and operational 
 4. Use shadcn/ui when starting a React application without an established system.
 5. Write a custom component only when the product requirement is genuinely specific.
 
-## Visual composition
+## Visual defaults for operational interfaces
 
 - Establish a small token set before composing pages: background, surface, border, text, muted text, accent, success, warning and danger.
 - Use one main sans family and at most one mono family.
