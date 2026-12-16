@@ -130,7 +130,7 @@ inside skill folders, nothing else on disk.
 
 ## Privacy model
 
-- Opt-in by use. Only members who used the agent have their messages stored.
+- Opt-in by use. Only members who used the agent have their messages stored, and only in public channels (where `@everyone` has View Channel and Read Message History; private channels and private threads are never indexed, and any previously stored rows for channels that are non-public or become private are purged automatically). Memory saving (`remember`) and dreaming are also disabled in private channels so private context cannot leak into shared server memory.
 - Opting out deletes that member's stored messages, memories, reactions, timezone, and summon words, and blocks further use.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.

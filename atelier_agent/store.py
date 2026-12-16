@@ -345,6 +345,36 @@ class Store:
             ).fetchone()
         return int(row[0]) if row else None
 
+    def indexed_channel_ids(self, guild_id: int) -> list[int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT DISTINCT channel_id FROM messages WHERE guild_id=?"
+                " UNION SELECT DISTINCT channel_id FROM message_reactions WHERE guild_id=?"
+                " UNION SELECT DISTINCT channel_id FROM channel_state",
+                (guild_id, guild_id),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def purge_channels(self, channel_ids: Iterable[int]) -> int:
+        ids = list(dict.fromkeys(int(cid) for cid in channel_ids))
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock, self._db:
+            self._db.execute(
+                f"DELETE FROM message_reactions WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+            cur = self._db.execute(
+                f"DELETE FROM messages WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+            self._db.execute(
+                f"DELETE FROM channel_state WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+        return cur.rowcount
+
     def last_seen(self, channel_id: int) -> int:
         with self._lock:
             row = self._db.execute(

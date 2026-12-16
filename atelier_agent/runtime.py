@@ -120,6 +120,7 @@ class _Child:
     broken: bool = False
     last_context_tokens: int = 0
     turns_since_stats: int = 0
+    channel_public: bool = True
 
 
 def scrub_secrets(config: RuntimeConfig, text: str) -> str:
@@ -132,8 +133,11 @@ def scrub_secrets(config: RuntimeConfig, text: str) -> str:
 _scrub = scrub_secrets
 
 
-def _wrap_turn(channel_id: int, turn_slot: str, message: str) -> str:
-    return f"[[atelier_ctx:{channel_id}:{turn_slot}]]\n{message}"
+def _wrap_turn(
+    channel_id: int, turn_slot: str, message: str, *, channel_public: bool = True
+) -> str:
+    vis = "public" if channel_public else "private"
+    return f"[[atelier_ctx:{channel_id}:{vis}:{turn_slot}]]\n{message}"
 
 
 def _extract_assistant_text(msg: dict) -> str:
@@ -407,9 +411,10 @@ class AgentRuntime:
         images: list[dict] | None = None,
         *,
         turn_slot: str = "",
+        channel_public: bool = True,
     ) -> str:
         """images: core ImageContent dicts, {"type": "image", "data": <base64>, "mimeType": ...}; core resizes them."""
-        wrapped = _wrap_turn(channel_id, turn_slot, message)
+        wrapped = _wrap_turn(channel_id, turn_slot, message, channel_public=channel_public)
         if channel_id in self._maintenance_sleeping:
             self._cancel_maintenance(channel_id)
         try:
@@ -417,6 +422,7 @@ class AgentRuntime:
                 async with self._lock(channel_id):
                     self._configs[channel_id] = config
                     child = await self._ensure_child(channel_id, config)
+                    child.channel_public = channel_public
                     try:
                         text = await self._prompt(child, wrapped, images)
                     except AgentError:
@@ -449,9 +455,10 @@ class AgentRuntime:
         *,
         turn_slot: str = "",
         timeout: float | None = None,
+        channel_public: bool = True,
     ) -> str:
         """Run a concurrent turn on a pooled stateless (--no-session) pi worker so bursts don't queue."""
-        wrapped = _wrap_turn(channel_id, turn_slot, message)
+        wrapped = _wrap_turn(channel_id, turn_slot, message, channel_public=channel_public)
         effective_timeout = TURN_TIMEOUT if timeout is None else timeout
         async with self._get_overflow_sem():
             child = await self._acquire_overflow(config)
@@ -989,8 +996,16 @@ class AgentRuntime:
                 if isinstance(tokens, (int, float)):
                     child.last_context_tokens = int(tokens)
                 if isinstance(tokens, (int, float)) and tokens > COMPACT_AT_TOKENS:
-                    result = await self._dream_and_compact(channel_id, child, compact=True)
-                    child.last_context_tokens = result.tokens_after or 0
+                    if child.channel_public:
+                        result = await self._dream_and_compact(channel_id, child, compact=True)
+                        child.last_context_tokens = result.tokens_after or 0
+                    else:
+                        res = await self._request(
+                            child,
+                            {"type": "compact", "customInstructions": COMPACT_INSTRUCTIONS},
+                        )
+                        after = (res.get("data") or {}).get("estimatedTokensAfter")
+                        child.last_context_tokens = int(after) if isinstance(after, (int, float)) else 0
         except TimeoutError:
             await self._stop_child(channel_id)
         except AgentError:

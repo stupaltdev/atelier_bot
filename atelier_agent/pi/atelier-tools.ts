@@ -97,7 +97,7 @@ const MAX_REACTIONS_PER_TURN = 2;
 // Keep in sync with MAX_ACTIVE_JOBS in atelier_agent/store.py.
 const MAX_ACTIVE_JOBS = 5;
 const MAX_JOB_TASK_CHARS = 8000;
-const TURN_CTX_RE = /^\[\[atelier_ctx:(\d+):([^\]]*)\]\]\n([\s\S]*)$/;
+const TURN_CTX_RE = /^\[\[atelier_ctx:(\d+):(?:(public|private):)?([^\]]*)\]\]\n([\s\S]*)$/;
 const UNICODE_SHORTCODES: Record<string, string> = {
   sob: "😭",
   joy: "😂",
@@ -219,6 +219,7 @@ function truncate(value: string, cap: number): string {
 export default function (pi: ExtensionAPI) {
   let activeChannelId: bigint | null = envChannelId;
   let activeTurnSlot = "";
+  let activeChannelPublic = true;
   let turnReactions = 0;
   let turnFiles = 0;
   let turnFileBytes = 0;
@@ -227,10 +228,12 @@ export default function (pi: ExtensionAPI) {
     const match = TURN_CTX_RE.exec(event.text);
     if (match) {
       activeChannelId = BigInt(match[1]);
-      activeTurnSlot = match[2];
-      return { action: "transform" as const, text: match[3] };
+      activeChannelPublic = match[2] !== "private";
+      activeTurnSlot = match[3];
+      return { action: "transform" as const, text: match[4] };
     }
     activeChannelId = envChannelId;
+    activeChannelPublic = true;
     activeTurnSlot = "";
     return { action: "continue" as const };
   });
@@ -347,6 +350,9 @@ export default function (pi: ExtensionAPI) {
       about_user_id: Type.Optional(Type.String({ description: "Discord user id the fact is about" })),
     }),
     async execute(_toolCallId, params) {
+      if (!activeChannelPublic) {
+        return text("memory saving is disabled in private channels");
+      }
       const about = params.about_user_id?.trim() ?? "";
       const result = db
         .prepare("INSERT INTO memories (guild_id, author_id, content, created_at) VALUES (?, ?, ?, ?)")

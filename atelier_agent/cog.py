@@ -283,6 +283,87 @@ async def _is_admin(user) -> bool:
     return user.id in _env_admin_ids() or store.is_admin(user.id)
 
 
+def _is_public_channel(channel) -> bool:
+    """True only for guild channels (and public threads in them) where @everyone can view and read history."""
+    if channel is None:
+        return False
+    guild = getattr(channel, "guild", None)
+    if guild is None or (_guild_id is not None and guild.id != _guild_id):
+        return False
+    default_role = getattr(guild, "default_role", None)
+    if default_role is None:
+        return False
+    is_private = getattr(channel, "is_private", None)
+    if callable(is_private) and is_private():
+        return False
+    if getattr(channel, "type", None) == discord.ChannelType.private_thread:
+        return False
+    if isinstance(channel, discord.Thread):
+        channel = channel.parent
+        if channel is None:
+            return False
+    permissions_for = getattr(channel, "permissions_for", None)
+    if not callable(permissions_for):
+        return False
+    try:
+        perms = permissions_for(default_role)
+    except discord.ClientException:
+        return False
+    return bool(perms.view_channel and perms.read_message_history)
+
+
+def _resolve_cached_channel(guild: discord.Guild | None, channel_id: int):
+    if guild is not None:
+        get_cot = getattr(guild, "get_channel_or_thread", None)
+        if callable(get_cot):
+            ch = get_cot(channel_id)
+            if ch is not None:
+                return ch
+        ch = guild.get_channel(channel_id)
+        if ch is not None:
+            return ch
+    return _bot.get_channel(channel_id) if _bot is not None else None
+
+
+def _channel_and_child_thread_ids(guild: discord.Guild, channel) -> list[int]:
+    ids = [channel.id]
+    seen = {channel.id}
+    for thread in getattr(channel, "threads", ()) or ():
+        if thread.id not in seen:
+            seen.add(thread.id)
+            ids.append(thread.id)
+    for thread in getattr(guild, "threads", ()) or ():
+        if getattr(thread, "parent_id", None) == channel.id and thread.id not in seen:
+            seen.add(thread.id)
+            ids.append(thread.id)
+    return ids
+
+
+async def _purge_non_public_channels(guild: discord.Guild | None) -> int:
+    if guild is None or guild.id != _guild_id or store is None:
+        return 0
+    to_purge: list[int] = []
+    for cid in store.indexed_channel_ids(guild.id):
+        channel = _resolve_cached_channel(guild, cid)
+        if channel is None and _bot is not None:
+            try:
+                channel = await _bot.fetch_channel(cid)
+            except (discord.NotFound, discord.Forbidden):
+                channel = None
+            except discord.HTTPException as exc:
+                print(f"atelier agent: failed to verify channel {cid} visibility: {exc!r}")
+                continue
+        if not _is_public_channel(channel):
+            to_purge.append(cid)
+    deleted = store.purge_channels(to_purge)
+    if to_purge:
+        print(
+            f"atelier agent: purged {deleted} stored message(s) across "
+            f"{len(to_purge)} non-public/removed channel(s)"
+        )
+    return deleted
+
+
 def _discord_name(user) -> str:
     return getattr(user, "global_name", None) or user.name
 
@@ -291,6 +372,7 @@ def _clean_text(text: str, message: discord.Message) -> str:
     transformations = {
         re.escape(f"<#{channel.id}>"): f"#{channel.name}"
         for channel in message.channel_mentions
+        if _is_public_channel(channel)
     }
     for member in message.mentions:
         label = speaker_label(_discord_name(member), member.id, member.name)
@@ -412,7 +494,7 @@ async def _apply_pending_reactions(
             await target.add_reaction(resolved)
         except discord.HTTPException:
             continue
-        if bot_id is not None and guild is not None:
+        if bot_id is not None and guild is not None and _is_public_channel(channel):
             store.add_reaction(target.id, guild.id, channel.id, bot_id, _emoji_key(resolved))
 
 
@@ -511,6 +593,7 @@ async def _run_turn(
         tz_name = None
 
     bot_id = _bot.user.id if _bot and _bot.user else None
+    is_public = _is_public_channel(channel)
     turn_slot = _next_turn_slot(trigger.id)
     pending: list[PendingReaction] = []
     pending_files: list[PendingFile] = []
@@ -537,8 +620,10 @@ async def _run_turn(
         store.clear_pending_jobs(channel.id, turn_slot)
         try:
             if use_primary:
-                ans = await runtime.ask(channel.id, config, turn, images, turn_slot=turn_slot)
-                if not reaction_event:
+                ans = await runtime.ask(
+                    channel.id, config, turn, images, turn_slot=turn_slot, channel_public=is_public
+                )
+                if not reaction_event and is_public:
                     store.set_last_seen(channel.id, trigger.id)
             else:
                 ans = await runtime.ask_overflow(
@@ -548,6 +633,7 @@ async def _run_turn(
                     images,
                     turn_slot=turn_slot,
                     timeout=REACTION_TIMEOUT if reaction_event else None,
+                    channel_public=is_public,
                 )
             return ans
         except AgentError as e:
@@ -589,7 +675,7 @@ async def _run_turn(
     for job in jobs:
         _launch_job(job, trigger, author, config)
     if answer_error is not None and (pending or pending_files) and str(answer_error) == "the agent did not answer":
-        if use_primary:
+        if use_primary and is_public:
             store.set_last_seen(channel.id, trigger.id)
         answer = ""
     answer = _strip_no_reply(answer)
@@ -958,13 +1044,53 @@ def setup(bot: discord.Bot) -> None:
     async def _start_reaper():
         if not _reaper.is_running():
             _reaper.start()
-        _sync_emojis_from_guild(bot.get_guild(_guild_id))
+        guild = bot.get_guild(_guild_id)
+        _sync_emojis_from_guild(guild)
+        await _purge_non_public_channels(guild)
         _prewarm_runtime()
         await _report_interrupted_jobs()
 
     @bot.listen("on_guild_emojis_update")
     async def _on_guild_emojis_update(guild: discord.Guild, _before, _after):
         _sync_emojis_from_guild(guild)
+
+    @bot.listen("on_guild_channel_update")
+    async def _on_guild_channel_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        if after.guild.id != _guild_id:
+            return
+        if not _is_public_channel(after):
+            store.purge_channels(_channel_and_child_thread_ids(after.guild, after))
+            if _is_public_channel(before):
+                await _purge_non_public_channels(after.guild)
+
+    @bot.listen("on_guild_channel_delete")
+    async def _on_guild_channel_delete(channel: discord.abc.GuildChannel):
+        if channel.guild.id != _guild_id:
+            return
+        store.purge_channels(_channel_and_child_thread_ids(channel.guild, channel))
+
+    @bot.listen("on_thread_update")
+    async def _on_thread_update(_before: discord.Thread, after: discord.Thread):
+        if after.guild.id != _guild_id:
+            return
+        if not _is_public_channel(after):
+            store.purge_channels([after.id])
+
+    @bot.listen("on_thread_delete")
+    async def _on_thread_delete(thread: discord.Thread):
+        if thread.guild.id != _guild_id:
+            return
+        store.purge_channels([thread.id])
+
+    @bot.listen("on_guild_role_update")
+    async def _on_guild_role_update(before: discord.Role, after: discord.Role):
+        if after.guild.id != _guild_id or not after.is_default():
+            return
+        if (
+            before.permissions.view_channel != after.permissions.view_channel
+            or before.permissions.read_message_history != after.permissions.read_message_history
+        ):
+            await _purge_non_public_channels(after.guild)
 
     @bot.listen("on_message")
     async def _on_message(message: discord.Message):
@@ -975,9 +1101,10 @@ def setup(bot: discord.Bot) -> None:
         if not message.content and not message.attachments:
             return
 
+        is_public = _is_public_channel(message.channel)
         is_self = _bot.user is not None and message.author.id == _bot.user.id
         opt_status = None if is_self else store.opt_status(message.author.id)
-        if is_self or opt_status == "in":
+        if is_public and (is_self or opt_status == "in"):
             if not is_self:
                 store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             store.add_message(_stored(message, is_bot=is_self))
@@ -1048,12 +1175,17 @@ def setup(bot: discord.Bot) -> None:
             return
         if notice:
             store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
-            store.add_message(_stored(message))
+            if is_public:
+                store.add_message(_stored(message))
         await _run_turn(message, prompt, notice=notice, attachments=attachments, reply=reply)
 
     @bot.listen("on_raw_reaction_add")
     async def _on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         if payload.guild_id != _guild_id or _bot.user is None:
+            return
+        guild = bot.get_guild(_guild_id)
+        channel = _resolve_cached_channel(guild, payload.channel_id)
+        if not _is_public_channel(channel):
             return
         is_self = payload.user_id == _bot.user.id
         if not is_self and store.opt_status(payload.user_id) != "in":
@@ -1091,10 +1223,8 @@ def setup(bot: discord.Bot) -> None:
         if any(uid == _bot.user.id and rx_emoji == emoji for rx_emoji, uid in rx_list):
             return
 
-        channel = bot.get_channel(payload.channel_id)
         if channel is None or not hasattr(channel, "fetch_message"):
             return
-        guild = bot.get_guild(_guild_id)
         reactor = payload.member or (guild.get_member(payload.user_id) if guild else None)
         if reactor is None or getattr(reactor, "bot", False):
             return
@@ -1181,19 +1311,20 @@ def setup(bot: discord.Bot) -> None:
             allowed_mentions=discord.AllowedMentions.none(),
         )
         message = await ctx.interaction.original_response()
-        store.add_message(
-            StoredMessage(
-                id=message.id,
-                guild_id=message.guild.id,
-                channel_id=message.channel.id,
-                channel_name=getattr(message.channel, "name", None) or "unknown",
-                author_id=ctx.author.id,
-                author_name=author_name,
-                content=prompt + with_image,
-                created_at=int(message.created_at.timestamp()),
-                is_bot=False,
+        if _is_public_channel(message.channel):
+            store.add_message(
+                StoredMessage(
+                    id=message.id,
+                    guild_id=message.guild.id,
+                    channel_id=message.channel.id,
+                    channel_name=getattr(message.channel, "name", None) or "unknown",
+                    author_id=ctx.author.id,
+                    author_name=author_name,
+                    content=prompt + with_image,
+                    created_at=int(message.created_at.timestamp()),
+                    is_bot=False,
+                )
             )
-        )
         await _run_turn(
             message, prompt, author=ctx.author, notice=notice, attachments=[image] if image else None
         )
@@ -1507,6 +1638,12 @@ def setup(bot: discord.Bot) -> None:
             await ctx.respond(NOT_CONFIGURED, ephemeral=True)
             return
         target = channel or ctx.channel
+        if not _is_public_channel(target):
+            await ctx.respond(
+                "dreaming is disabled for private channels so private context isn't saved to shared server memory.",
+                ephemeral=True,
+            )
+            return
         await ctx.defer(ephemeral=True)
         try:
             result = await runtime.dream(target.id, config, compact=compact)
