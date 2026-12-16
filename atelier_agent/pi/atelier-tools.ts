@@ -5,6 +5,7 @@ import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { runRestrictedShell } from "./restricted-shell.ts";
+import { buildScreenshotToolResult, renderScreenshot } from "./screenshot-renderer.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
 import {
   isPublishConfigured,
@@ -657,6 +658,78 @@ export default function (pi: ExtensionAPI) {
       return text(`queued file ${filename}`);
     },
   });
+
+  if (!process.env.ATELIER_JOB_DIR) {
+    pi.registerTool({
+      name: "render_screenshot",
+      label: "Render screenshot",
+      description:
+        "Render a saved website page or inline HTML/SVG snippet to a PNG screenshot using a lightweight offline HTML/CSS engine (no browser, no JS execution), returning both the image and layout measurements (content height, horizontal overflow, text collisions, landmark y-positions). Pages render as if served under /<site-name>/, so root-absolute links fail like they would live, and remote URLs never load. Optionally attach the PNG to your Discord reply with attach_filename.",
+      promptSnippet: "Render HTML/SVG or a saved website page to a PNG screenshot with layout checks",
+      promptGuidelines: [
+        "Use render_screenshot at width 1200 (height 900) and width 390 (height 844) to visually inspect websites or UI mockups.",
+        "Pass attach_filename (e.g. 'preview.png') only when the user wants the rendered PNG posted in Discord; omit it when inspecting privately.",
+      ],
+      parameters: Type.Object({
+        site: Type.Optional(Type.String({ description: "Saved website name to render (omit when passing inline html)" })),
+        path: Type.Optional(Type.String({ description: "Relative file path inside the saved site (default: index.html)" })),
+        html: Type.Optional(Type.String({ description: "Inline HTML or SVG markup to render (omit when using site)" })),
+        width: Type.Optional(Type.Integer({ minimum: 200, maximum: 2000, default: 1200, description: "Viewport width in CSS px" })),
+        height: Type.Optional(Type.Integer({ minimum: 100, maximum: 4000, default: 900, description: "Viewport height in CSS px (ignored when full_page is true)" })),
+        full_page: Type.Optional(Type.Boolean({ default: false, description: "Capture full content height (up to 4000px) instead of fixed viewport height" })),
+        color_scheme: Type.Optional(Type.Union([Type.Literal("light"), Type.Literal("dark")], { default: "light", description: "Drives prefers-color-scheme media queries" })),
+        scale: Type.Optional(Type.Number({ minimum: 0.5, maximum: 2, default: 1, description: "Device pixel ratio (0.5 to 2)" })),
+        attach_filename: Type.Optional(Type.String({ description: "Optional PNG filename to also attach to your Discord reply" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        if (!params.site && !params.html) {
+          throw new Error("pass either site or html");
+        }
+        if (params.site && params.html) {
+          throw new Error("pass either site or html, not both");
+        }
+        let rootDir: string | undefined;
+        if (params.site) {
+          const siteName = validateSiteName(params.site);
+          rootDir = join(requireWorkspace(), siteName);
+          if (!existsSync(rootDir)) throw new Error(`no site named ${siteName}`);
+        }
+        const result = await renderScreenshot(
+          {
+            html: params.html,
+            root_dir: rootDir,
+            path: params.path,
+            width: params.width,
+            height: params.height,
+            full_page: params.full_page,
+            color_scheme: params.color_scheme,
+            scale: params.scale,
+          },
+          signal,
+        );
+        let extraNote: string | undefined;
+        if (params.attach_filename !== undefined) {
+          if (activeChannelId === null) {
+            extraNote = "file attachments are unavailable in this session";
+          } else {
+            const rawName = params.attach_filename.trim();
+            const finalName = rawName.toLowerCase().endsWith(".png") ? rawName : `${rawName}.png`;
+            const { filename } = validateFileInput({ filename: finalName, content: "" });
+            const pngBytes = Buffer.from(result.data_base64, "base64");
+            checkFileLimits(turnFiles, turnFileBytes, pngBytes.byteLength);
+            db.prepare(
+              "INSERT INTO pending_files (guild_id, channel_id, filename, data, created_at, turn_slot) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(guildId, activeChannelId, filename, pngBytes, Math.floor(Date.now() / 1000), activeTurnSlot);
+            turnFiles += 1;
+            turnFileBytes += pngBytes.byteLength;
+            extraNote = `queued Discord attachment: ${filename}`;
+          }
+        }
+        const modelSupportsImages = !ctx?.model || ctx.model.input.includes("image");
+        return buildScreenshotToolResult(result, { modelSupportsImages, extraNote });
+      },
+    });
+  }
 
   pi.registerTool({
     name: "react",
