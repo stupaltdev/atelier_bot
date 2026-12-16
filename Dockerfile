@@ -5,9 +5,10 @@ COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
-# opencv-python-headless still wants libglib/libgl runtime bits on slim images
+# OpenCV runtime libraries and the restricted shell's sandbox library and utilities.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 \
+      libseccomp2 bc binutils bsdextrautils ncal file \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

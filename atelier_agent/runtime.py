@@ -47,7 +47,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task,start_website_task"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task,start_website_task,run_shell"
 # Coding workers write files in their own job workspace and can research; they cannot run anything.
 WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch"
 BASE_FLAGS = [
@@ -735,6 +735,15 @@ class AgentRuntime:
         if channel_id is not None:
             env["ATELIER_CHANNEL_ID"] = str(channel_id)
         env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
+        shell_dir = Path(config.data_dir).absolute() / "shell"
+        shell_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            shell_fd = os.open(shell_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(shell_fd, 0o700)
+            finally:
+                os.close(shell_fd)
+        env["ATELIER_SHELL_DIR"] = str(shell_dir)
         if config.cloudflare_account_id:
             env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
         if config.cloudflare_api_token:

@@ -3,8 +3,8 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
-No general filesystem or shell access. It can read images, sees reactions and the message being replied to, and can react to messages.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `run_shell`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
+No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
 
@@ -50,6 +50,21 @@ Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/
 Ask Nib for a download (for example, a code file, text file, SVG, or a file from a saved website).
 Nib uses `send_file` to attach it to its reply in the current channel, with or without reply text.
 It can attach up to 10 files per turn, with an 8 MiB limit per file and 8 MiB total.
+
+## Restricted shell
+
+`run_shell(command, timeout_ms?)` runs allowlisted system utilities in a workspace shared by turns in
+the same Discord channel (`<data_dir>/shell/<channel_id>`), separate from bot data, sites, and jobs.
+For example, use `echo hello | tr a-z A-Z` or `seq 1 5 | wc -l`. Commands accept quoted arguments
+and up to six pipe stages, but run without a shell, inherited credentials, or networking. They do not
+support interpreters, redirection, variables, command substitution, absolute paths, parent traversal,
+or filesystem links. Only one file-modifying command is allowed per pipeline.
+
+The workspace is capped at 100 entries and 10 MiB. Calls time out after 5 seconds by default
+(100–10,000 ms configurable), and combined output is capped at 16 KiB. Background workers don't get this tool.
+Execution requires 64-bit x86 or ARM Linux with Landlock ABI 3 or later and `libseccomp.so.2`
+available; if the sandbox cannot be applied the command does not run. Individual utilities must
+be installed in `/usr/bin`. The Docker image includes the supporting packages.
 
 ## Background jobs
 

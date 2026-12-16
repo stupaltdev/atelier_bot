@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
+import { runRestrictedShell } from "./restricted-shell.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
 import {
   isPublishConfigured,
@@ -608,6 +609,23 @@ export default function (pi: ExtensionAPI) {
       } catch (error) {
         websiteToolError(error);
       }
+    },
+  });
+
+  pi.registerTool({
+    name: "run_shell",
+    label: "Run restricted shell command",
+    description: "Run allowlisted utilities in this channel's private shell workspace. Use relative paths, quoting and pipes only. No scripts, network access, redirections, or environment expansion.",
+    parameters: Type.Object({
+      command: Type.String({ minLength: 1, maxLength: 1000 }),
+      timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 10000 })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const shellDir = process.env.ATELIER_SHELL_DIR;
+      if (!shellDir) throw new Error("ATELIER_SHELL_DIR is not set");
+      if (activeChannelId === null || !activeTurnSlot) throw new Error("shell is unavailable outside a channel turn");
+      const output = await runRestrictedShell(join(shellDir, String(activeChannelId)), params.command, params.timeout_ms, signal);
+      return text(output || "(no output)");
     },
   });
 
