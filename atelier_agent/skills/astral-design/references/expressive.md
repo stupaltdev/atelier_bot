@@ -10,6 +10,8 @@ Imagine a solid black shape for the most important thing. Where is it, how big i
 - **Visual medium.** Documentary imagery from supplied material, painted light and shadow, type cut from a solid, a working instrument, a precise drawing, a deliberately crude doodle, a live example of the product. Pick a medium you can execute convincingly with available assets.
 - **Pace.** Immediate immersion, a joke with a delayed punchline, brisk comparison, slow reading with occasional interruptions, or a compact tool that changes in place. Plan the second view too. A stack of identical title, paragraph and image sections flattens the story.
 
+**Discard the safe first idea on an open brief.** A text column beside an illustration followed by the actual content is a common trap, even with spectacular artwork. Unless requested, eliminate that candidate. Let visitors encounter the thing they came for in the opening composition. For a collection, arrange the pieces themselves into a striking shape, associate the names with the pieces and let people explore from there. For a story, make the first scene do the work of the introduction. For a single object, let its contours determine where the words go. Ask what would break if you removed the subject. If only an empty box remains, push the composition further.
+
 ### Same subject, different visual worlds
 
 Consider a site about tidal pools. Three briefs could produce entirely different pages.

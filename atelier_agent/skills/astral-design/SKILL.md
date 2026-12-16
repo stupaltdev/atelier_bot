@@ -11,14 +11,16 @@ metadata:
 
 Use for UI work, including reviews and small edits. Respect the brief, existing product language, accessibility, localization, security and real data. Read adjacent screens and retain what works. On a focused edit, fit the change to its surroundings. Keep planning, tool notes and commentary about the design out of the page.
 
-Load the [build loop](references/build-loop.md) with `load_skill("astral-design", "references/build-loop.md")`. For new sites, redesigns and creative work also load `load_skill("astral-design", "references/expressive.md")`. Use [operational defaults](references/operational.md) for work screens. These are local skill files.
+Load the [build loop](references/build-loop.md) with `load_skill("astral-design", "references/build-loop.md")`. For creative surfaces also load `load_skill("astral-design", "references/expressive.md")`. Use [operational defaults](references/operational.md) for work screens.
 
 ## Before writing a new design
 
 1. **Find the hook.** Who is here, what should they see, feel or do first, and what detail belongs specifically to this brief? Look at the actual content and assets. A typeface name, a place and a product can call for very different interpretations. Use context to resolve ambiguity. Background workers make a reasonable choice.
-2. **Imagine three thumbnails privately.** In a few words each, change the dominant shape, where the eye starts and how the next thing is discovered. Colour swaps count as the same layout. Include a direction that challenges your first instinct. Pick the most arresting one that makes the task clear on a phone. Build only the winner.
-3. **Reject the interchangeable draft.** Hide the logo and replace the nouns. Could this still be a portfolio, a menu AND a joke page? Change what occupies the screen. A thin masthead, enormous left title, isolated drawing on the right and ruled rows underneath is a template too. Watch for cream paper, tiny mono captions, arbitrary numbering and one accent travelling together from brief to brief.
+2. **Imagine three thumbnails privately.** One short phrase each. Change the dominant shape, where the eye starts and how the next thing is discovered. Colour swaps count as the same layout. Include a direction that challenges your first instinct. Pick the most arresting one that makes the task clear on a phone. Build only the winner.
+3. **Reject the interchangeable draft.** Hide the logo and replace the nouns. Could this still be a portfolio, a menu AND a joke page? Change what occupies the screen. If the default is a left headline beside a drawing, try making the drawing the entire space, opening directly on the collection or weaving the words into the subject. Watch for cream paper, tiny mono captions, arbitrary numbering and ruled rows travelling together from brief to brief.
 4. **Commit to the visual idea.** Decide how it shapes the opening, a later section or state, and a small interaction or detail. Spend implementation effort on those decisions before adding supporting sections. If prior designs or multiple variants are in context, deliberately change the composition, visual medium and reading path between independent concepts. Preserve continuity within a product.
+
+**Website workers, start writing as soon as you pick a direction.** Put code directly into `write_file`, one file per call. Draw intricate artwork in a separate local SVG if helpful. Refine it in place with `edit_file`. Save the budget for polish by writing markup and path coordinates only once.
 
 ## Match the amount of expression to the moment
 
@@ -33,7 +35,7 @@ A shop window can be exuberant and its checkout quiet. Let the user's direction 
 - **At a distance** use contrast in scale, shape, light, negative space or density to establish a clear focal point. Choose the layout that fits the content, from a single uninterrupted field to precise shared tracks. Align related edges. Reserve space for overlaps and keep text, focus and actions clear.
 - **At reading distance** compose actual words and imagery together. Shape line breaks, weight, measure and spacing. Choose colours from the subject or product. Use as many tones as the material needs, with stable roles for text, surfaces, actions and states. Check contrast against the busiest area. [Palette fallbacks](references/colour-palettes.md) are optional.
 - **Up close** give people the “glitter” of intentional details. Pick a physical property, a quirk of the content or an interaction to reward attention. Show how it affects edges, light, texture, transitions or feedback. Repeat with variation. Even a spare page can have extraordinary letterforms or a beautifully resolved change of state.
-- **Cut generic filler.** Remove decorative metadata, duplicate labels, fake stats, empty panels, stock icons, repeated card shells and effects anyone could paste on top. Every control works. Keep copy specific to the people and subject. See [common pitfalls](references/banned-patterns.md).
+- **Cut generic filler.** Remove decorative metadata, duplicate labels, fake stats, empty panels, stock icons, repeated card shells and effects anyone could paste on top. Present related facts in plain language. Reserve chips for real filters or choices. Make every control work. Keep copy specific to the people and subject. See [common pitfalls](references/banned-patterns.md).
 
 ## Make it work
 

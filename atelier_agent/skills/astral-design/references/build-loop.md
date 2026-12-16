@@ -2,7 +2,7 @@
 
 ## 1. Decide briefly
 
-For a new design, compare three distinct compositions privately as described in the skill. Keep a short working note for the winner. For a review or small fix, start with the current design and the requested change. Use the brief to fill these in.
+For a new design, compare three distinct compositions privately as described in the skill. Limit planning to a few lines. For a review or small fix, start with the current design and the requested change. Use the brief to answer these questions as you work.
 
 - Audience, main action or experience, real content that must be visible first.
 - What dominates the opening, how the eye moves and what changes next. Which decision makes this unmistakably about this subject?
@@ -10,13 +10,14 @@ For a new design, compare three distinct compositions privately as described in 
 - Desktop arrangement and phone recomposition. Set a measurable target at 390×844, such as the selected route and fare visible together or the first work sample beginning before y600.
 - Relevant breakpoints, states and recovery path.
 
-Keep this internal. Build one direction. For a review-only request, capture and diagnose within scope.
+Keep this internal. Build one direction. In a website workspace, call `write_file` for the first file as soon as you pick the direction. Write SVG paths and CSS directly in the tool call. For a review-only request, capture and diagnose within scope.
 
 ## 2. Build the decisive part first
 
 - Start with the real content and the most important visual or working control. Give it space in layout. Make the next section or state feel connected. Test the shape of actual words, including a long label.
 - Choose intrinsic flow, flex, grid, a scene with its own coordinates or a combination. Align comparable values on shared tracks. Reserve space for art, transforms and sticky controls. Let text reflow and keep touch targets around 44px. Avoid fixed heights that clip content.
 - Use local assets and relative paths. Render a complete, meaningful first frame in HTML/CSS/SVG. Keep functional controls and text outside decorative layers. Provide accessible names, hide purely decorative art from assistive technology and keep it from intercepting input.
+- In a worker, read back the ends of long generated files with `read_file` (use `offset` for long files). Remove duplicate or truncated fragments. Check for a second script include, content after `</html>`, unclosed comments and stray closing braces. The static preview can look fine with broken JS.
 
 ## 3. Capture both sizes each round
 
@@ -39,9 +40,12 @@ Keep what works. Fix concrete issues within the brief. For a new design or reque
 | Observation | Possible edit |
 |---|---|
 | First work appears after a full screen of biography | Open with the actual work and place the introduction in its negative space or after it |
+| Empty upper half, key content pushed off screen | Remove the forced viewport height and bottom alignment. Fit the main subject and the next useful detail together |
 | The subject is an interchangeable blob | Redraw its contour and two identifying interior features from the subject, then crop around those features |
 | Every section has the same weight | Give the strongest item a full spread and group secondary material into a compact index |
 | Phone loses the main image | Reframe the SVG around the subject with a phone crop and reserve an in-flow caption |
+| Lettering loses its first or last glyph on phones | Fit the entire word inside the SVG viewBox with room for stroke widths. Crop the surrounding scenery separately |
+| Copy describes the implementation (“no fonts loaded”) | Replace it with a detail about the actual work or remove the line |
 | Header and values collide | Put labels and values on the same explicit grid tracks and reset spans at the narrow breakpoint |
 | Action disappears below a long list | Bring detail into view on selection, move focus to its heading and offer a return to the selected item |
 
