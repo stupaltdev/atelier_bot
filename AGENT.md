@@ -34,7 +34,8 @@ No general filesystem or code execution access. It can read images, sees reactio
 `/agentadmin` (ephemeral, owner + delegated Nib admins):
 
 - `provider name:...` / `model name:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
-- `status` (provider, model, key tail, exa key, admin count, stats including dreams & reactions)
+- `status` (provider, model, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
+- `jev` (configure the Jev autonomous reaction spotter: base URL, model, API key, mode `on`/`shadow`/`off`, daily call limit)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
 - `reset channel:...` (fresh session for a channel)
@@ -136,4 +137,4 @@ inside skill folders, nothing else on disk.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
-- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files.
+- **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When Jev is configured (`/agentadmin jev` or `JEV_*` env vars), Jev scans small truncated batches of opted-in public messages and nominates standout candidates to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.

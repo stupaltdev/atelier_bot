@@ -112,6 +112,14 @@ REACTION_EVENT_REMINDER = (
     "never casually join in on ⏰, only use ⏰ if the message is truly top-tier and deserves the clockboard]"
 )
 
+AUTONOMOUS_REACTION_REMINDER = (
+    "[autonomous reaction check: Jev flagged a recent message as possibly worth a reaction. "
+    "this is completely optional — if it's a false alarm or doesn't genuinely hit for you, just output [NO_REPLY] to turn it down. "
+    "if you actually feel it, call react(emoji, message_id) with an emoji that emphasises your real thoughts "
+    "(e.g. 😭, ✅, or ⏰ ONLY if it's genuinely top-tier funny, cunty, or someone getting clocked — or another fitting emoji) "
+    "and output exactly [NO_REPLY]. do not send a text reply.]"
+)
+
 DREAM_PROMPT = """[internal dream consolidation - NOT shown to Discord users]
 This channel session is about to be compacted. Consolidate any genuinely durable knowledge from this session into long-term memory so you remember it without relying only on static skill files.
 
@@ -316,6 +324,7 @@ def build_turn(
     memories: str = "",
     message_id: int | None = None,
     reaction_event: bool = False,
+    reaction_reminder: str | None = None,
 ) -> str:
     attached = f" [{image_count} image{'s' if image_count != 1 else ''} attached]" if image_count else ""
     time_note = ""
@@ -328,7 +337,10 @@ def build_turn(
     who = speaker_label(user_name, user_id, user_handle)
     header = f"[from {who} in #{channel_name}{msg_note}{time_note}]{attached}\n"
     blocks = "".join(block + "\n\n" for block in (memories, context, reply) if block)
-    reminder = REACTION_EVENT_REMINDER if reaction_event else LENGTH_REMINDER
+    if reaction_event:
+        reminder = reaction_reminder or REACTION_EVENT_REMINDER
+    else:
+        reminder = LENGTH_REMINDER
     # A reminder at the end of every turn holds up over long sessions better than the system prompt alone.
     return header + blocks + prompt + "\n\n" + reminder
 
@@ -355,5 +367,26 @@ def build_reaction_prompt(
     excerpt = target_content[:600] + " [cut off]" if len(target_content) > 600 else (target_content or "(no text)")
     return (
         f"[reaction event] {reactor} reacted {emoji} to {target_who} [msg:{target_message_id}]:\n"
+        f"{excerpt}{reactions_summary}"
+    )
+
+
+def build_autonomous_reaction_prompt(
+    target_author_name: str,
+    target_author_id: int,
+    target_author_handle: str | None,
+    target_content: str,
+    target_message_id: int,
+    *,
+    jev_hint: str = "",
+    jev_reason: str = "",
+    reactions_summary: str = "",
+) -> str:
+    target_who = speaker_label(target_author_name, target_author_id, target_author_handle)
+    excerpt = target_content[:600] + " [cut off]" if len(target_content) > 600 else (target_content or "(no text)")
+    note_parts = [p for p in (jev_hint, jev_reason) if p]
+    note = f" (Jev note: {' — '.join(note_parts)})" if note_parts else ""
+    return (
+        f"[autonomous reaction check] {target_who} posted [msg:{target_message_id}]{note}:\n"
         f"{excerpt}{reactions_summary}"
     )

@@ -14,9 +14,19 @@ import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
+from .jev import (
+    DEFAULT_BATCH_WAIT_SECONDS,
+    DEFAULT_DAILY_CALL_LIMIT,
+    DEFAULT_MAX_CHARS_PER_MESSAGE,
+    DEFAULT_MIN_CONFIDENCE,
+    JevConfig,
+    evaluate_batch as jev_evaluate_batch,
+)
 from .prompt import (
+    AUTONOMOUS_REACTION_REMINDER,
     NO_REPLY_TOKEN,
     SYSTEM_PROMPT,
+    build_autonomous_reaction_prompt,
     build_reaction_prompt,
     build_turn,
     build_worker_prompt,
@@ -73,6 +83,8 @@ _publish_lock: asyncio.Lock | None = None
 _turn_seq = 0
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
+_jev_buffers: dict[int, list[StoredMessage]] = {}
+_jev_tasks: dict[int, asyncio.Task] = {}
 # Finished coding jobs the channel's agent hears about on its next turn.
 _job_notes: dict[int, list[str]] = {}
 _job_tasks: set[asyncio.Task] = set()
@@ -221,6 +233,70 @@ def _data_dir() -> Path:
 
 def _setting(key: str, env: str) -> str:
     return (store.get_setting(key) or os.environ.get(env) or "").strip()
+
+
+def _parse_int_setting(key: str, env: str, default: int, *, minimum: int = 1) -> int:
+    raw = _setting(key, env)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _parse_float_setting(
+    key: str, env: str, default: float, *, minimum: float = 0.0, maximum: float | None = None
+) -> float:
+    raw = _setting(key, env)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value < minimum or (maximum is not None and value > maximum):
+        return default
+    return value
+
+
+def _jev_config() -> JevConfig:
+    base_url = _setting("jev_base_url", "JEV_BASE_URL")
+    api_key = _setting("jev_api_key", "JEV_API_KEY")
+    model = _setting("jev_model", "JEV_MODEL")
+    raw_enabled = _setting("jev_enabled", "JEV_ENABLED").lower()
+    if raw_enabled in {"0", "false", "off", "no"}:
+        enabled = False
+    elif raw_enabled in {"1", "true", "on", "yes", "shadow"}:
+        enabled = True
+    else:
+        enabled = bool(base_url and api_key and model)
+    raw_shadow = _setting("jev_shadow_mode", "JEV_SHADOW_MODE").lower()
+    shadow_mode = raw_enabled == "shadow" or raw_shadow in {"1", "true", "on", "yes", "shadow"}
+    return JevConfig(
+        enabled=enabled,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        shadow_mode=shadow_mode,
+        max_chars_per_message=_parse_int_setting(
+            "jev_max_chars", "JEV_MAX_CHARS", DEFAULT_MAX_CHARS_PER_MESSAGE, minimum=40
+        ),
+        batch_wait_seconds=_parse_float_setting(
+            "jev_batch_wait", "JEV_BATCH_WAIT", DEFAULT_BATCH_WAIT_SECONDS, minimum=0.0
+        ),
+        min_confidence=_parse_float_setting(
+            "jev_min_confidence",
+            "JEV_MIN_CONFIDENCE",
+            DEFAULT_MIN_CONFIDENCE,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        daily_call_limit=_parse_int_setting(
+            "jev_daily_limit", "JEV_DAILY_LIMIT", DEFAULT_DAILY_CALL_LIMIT, minimum=1
+        ),
+    )
 
 
 def _config() -> RuntimeConfig:
@@ -468,12 +544,13 @@ async def _apply_pending_reactions(
     channel: discord.abc.Messageable,
     trigger: discord.Message,
     pending: list[PendingReaction],
-) -> None:
+) -> int:
     if not pending:
-        return
+        return 0
     guild = getattr(trigger, "guild", None)
     bot_id = _bot.user.id if _bot and _bot.user else None
     cache: dict[int, discord.Message | None] = {trigger.id: trigger}
+    applied = 0
     for item in pending:
         target_id = item.target_message_id or trigger.id
         target = cache.get(target_id)
@@ -494,8 +571,10 @@ async def _apply_pending_reactions(
             await target.add_reaction(resolved)
         except discord.HTTPException:
             continue
+        applied += 1
         if bot_id is not None and guild is not None and _is_public_channel(channel):
             store.add_reaction(target.id, guild.id, channel.id, bot_id, _emoji_key(resolved))
+    return applied
 
 
 def _build_turn_payload(
@@ -511,6 +590,7 @@ def _build_turn_payload(
     *,
     reaction_event: bool,
     use_primary: bool,
+    reaction_reminder: str | None = None,
 ) -> str:
     if use_primary:
         seen = store.last_seen(channel.id)
@@ -567,6 +647,7 @@ def _build_turn_payload(
         memories=memories_block,
         message_id=trigger.id,
         reaction_event=reaction_event,
+        reaction_reminder=reaction_reminder,
     )
 
 
@@ -578,14 +659,15 @@ async def _run_turn(
     attachments: list[discord.Attachment] | None = None,
     reply: str = "",
     reaction_event: bool = False,
-) -> None:
+    reaction_reminder: str | None = None,
+) -> int:
     author = author or trigger.author
     channel = trigger.channel
     config = _config()
     if not _configured(config):
         if not reaction_event:
             await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
-        return
+        return 0
 
     tz_name = store.get_timezone(author.id)
     tz_info = resolve_tzinfo(tz_name) if tz_name else None
@@ -614,6 +696,7 @@ async def _run_turn(
             bot_id,
             reaction_event=reaction_event,
             use_primary=use_primary,
+            reaction_reminder=reaction_reminder,
         )
         store.clear_pending_reactions(channel.id, turn_slot)
         store.clear_pending_files(channel.id, turn_slot)
@@ -650,15 +733,14 @@ async def _run_turn(
 
     primary_lock = _channel_lock(channel.id)
     if reaction_event:
-        # Run silent reaction-join turns on a stateless overflow worker so they never block
+        # Run silent reaction turns on a stateless overflow worker so they never block
         # the primary channel lock or pollute the persistent session's context window.
         sem = _overflow_sem(channel.id)
         if primary_lock.locked() or runtime.is_primary_busy(channel.id) or sem.locked():
-            return
+            return 0
         async with sem:
             answer = await _execute_on_lane([], use_primary=False)
-        await _apply_pending_reactions(channel, trigger, pending)
-        return
+        return await _apply_pending_reactions(channel, trigger, pending)
 
     use_primary = False
     async with _ChannelTyping(channel):
@@ -680,7 +762,7 @@ async def _run_turn(
         answer = ""
     answer = _strip_no_reply(answer)
     if not answer and not pending_files:
-        return
+        return 0
 
     chunks = _split(_with_notice(notice, answer)) if answer else [None]
     if len(chunks) > MAX_REPLY_CHUNKS:
@@ -698,6 +780,205 @@ async def _run_turn(
             sent = await channel.send(chunk, allowed_mentions=NO_MENTIONS)
         if not use_primary and sent is not None:
             _mark_overflow_bot_msg(sent.id)
+    return 0
+
+
+async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
+    channel_id = getattr(channel, "id", None)
+    if channel_id is None or store is None:
+        return
+    batch = _jev_buffers.pop(channel_id, [])
+    if not batch:
+        return
+    jev_cfg = _jev_config()
+    if not jev_cfg.configured or not _is_public_channel(channel):
+        return
+    if not jev_cfg.shadow_mode and not _configured(_config()):
+        return
+
+    now = time.time()
+    if now - _reaction_cooldowns.get(channel_id, 0.0) < REACTION_COOLDOWN_SECONDS:
+        return
+    daily = store.jev_daily_stats()
+    if daily["calls"] >= jev_cfg.daily_call_limit:
+        return
+
+    eligible: list[StoredMessage] = []
+    seen_ids: set[int] = set()
+    for msg in batch:
+        if msg.id in seen_ids or msg.id in _reaction_engaged or msg.is_bot:
+            continue
+        if now - msg.created_at > REACTION_MAX_AGE_SECONDS:
+            continue
+        if store.opt_status(msg.author_id) != "in":
+            continue
+        seen_ids.add(msg.id)
+        eligible.append(msg)
+    if not eligible:
+        return
+
+    by_id = {m.id: m for m in eligible}
+    profiles = store.get_profiles({m.author_id for m in eligible})
+    result = await jev_evaluate_batch(
+        jev_cfg,
+        eligible,
+        channel_name=getattr(channel, "name", None) or "unknown",
+        profiles=profiles,
+    )
+    guild_id = _guild_id or eligible[-1].guild_id
+    if result.error:
+        store.record_jev_check(
+            guild_id,
+            channel_id,
+            len(eligible),
+            outcome="error",
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+        )
+        print(f"atelier jev error in #{getattr(channel, 'name', channel_id)}: {scrub_secrets(result.error, [jev_cfg.api_key])}")
+        return
+
+    candidate = result.candidate
+    if candidate is None or candidate.message_id not in by_id:
+        store.record_jev_check(
+            guild_id,
+            channel_id,
+            len(eligible),
+            outcome="skip",
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+        )
+        return
+
+    if jev_cfg.shadow_mode:
+        store.record_jev_check(
+            guild_id,
+            channel_id,
+            len(eligible),
+            candidate_message_id=candidate.message_id,
+            hint=candidate.hint,
+            reason=candidate.reason,
+            confidence=candidate.confidence,
+            outcome="shadow",
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+        )
+        return
+
+    if (
+        candidate.message_id in _reaction_engaged
+        or _channel_lock(channel_id).locked()
+        or (runtime is not None and runtime.is_primary_busy(channel_id))
+        or _overflow_sem(channel_id).locked()
+        or not hasattr(channel, "fetch_message")
+    ):
+        store.record_jev_check(
+            guild_id,
+            channel_id,
+            len(eligible),
+            candidate_message_id=candidate.message_id,
+            hint=candidate.hint,
+            reason=candidate.reason,
+            confidence=candidate.confidence,
+            outcome="busy",
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+        )
+        return
+
+    target_stored = by_id[candidate.message_id]
+    if store.opt_status(target_stored.author_id) != "in":
+        return
+
+    _mark_reaction_engaged(candidate.message_id, now)
+    _reaction_cooldowns[channel_id] = now
+
+    try:
+        target_msg = await channel.fetch_message(candidate.message_id)
+    except discord.HTTPException:
+        store.record_jev_check(
+            guild_id,
+            channel_id,
+            len(eligible),
+            candidate_message_id=candidate.message_id,
+            hint=candidate.hint,
+            reason=candidate.reason,
+            confidence=candidate.confidence,
+            outcome="error",
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+        )
+        return
+
+    bot_id = _bot.user.id if _bot and _bot.user else None
+    rx_list = store.reactions_for_messages([candidate.message_id]).get(candidate.message_id, [])
+    rx_profiles = store.get_profiles({uid for _, uid in rx_list} | {target_stored.author_id})
+    rx_summary = format_reactions(rx_list, rx_profiles, bot_id)
+    target_profile = rx_profiles.get(target_stored.author_id)
+    autonomous_prompt = build_autonomous_reaction_prompt(
+        target_profile[0] if target_profile else target_stored.author_name,
+        target_stored.author_id,
+        target_profile[1] if target_profile else None,
+        target_stored.content,
+        target_stored.id,
+        jev_hint=candidate.hint,
+        jev_reason=candidate.reason,
+        reactions_summary=rx_summary,
+    )
+    applied = await _run_turn(
+        target_msg,
+        autonomous_prompt,
+        author=target_msg.author,
+        reaction_event=True,
+        reaction_reminder=AUTONOMOUS_REACTION_REMINDER,
+    )
+    store.record_jev_check(
+        guild_id,
+        channel_id,
+        len(eligible),
+        candidate_message_id=candidate.message_id,
+        hint=candidate.hint,
+        reason=candidate.reason,
+        confidence=candidate.confidence,
+        outcome="reacted" if applied > 0 else "vetoed",
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+    )
+
+
+def _enqueue_jev_message(channel: discord.abc.Messageable, stored_msg: StoredMessage) -> None:
+    jev_cfg = _jev_config()
+    if not jev_cfg.configured or not _is_public_channel(channel):
+        return
+    channel_id = getattr(channel, "id", None)
+    if channel_id is None:
+        return
+    buf = _jev_buffers.setdefault(channel_id, [])
+    buf.append(stored_msg)
+    max_keep = jev_cfg.max_batch_messages * 2
+    if len(buf) > max_keep:
+        del buf[:-max_keep]
+
+    async def _runner(delay: float) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await _flush_jev_channel(channel)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"atelier jev runner error: {exc}")
+        finally:
+            if _jev_tasks.get(channel_id) is asyncio.current_task():
+                _jev_tasks.pop(channel_id, None)
+
+    existing = _jev_tasks.get(channel_id)
+    if len(buf) >= jev_cfg.max_batch_messages:
+        if existing is not None and not existing.done():
+            existing.cancel()
+        _jev_tasks[channel_id] = asyncio.create_task(_runner(0.0))
+    elif existing is None or existing.done():
+        _jev_tasks[channel_id] = asyncio.create_task(_runner(jev_cfg.batch_wait_seconds))
 
 
 def _launch_job(job: CodingJob, trigger: discord.Message, author, config: RuntimeConfig) -> None:
@@ -1019,6 +1300,65 @@ class _PagesModal(discord.ui.Modal):
         _prewarm_runtime()
 
 
+class _JevModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Configure Jev reaction spotter")
+        current = _jev_config()
+        current_mode = "off" if not current.enabled else ("shadow" if current.shadow_mode else "on")
+        self.base_url = discord.ui.InputText(
+            label="OpenAI-compatible base URL",
+            required=True,
+            value=current.base_url,
+            placeholder="https://api.example.com/v1",
+        )
+        self.model = discord.ui.InputText(
+            label="Model name",
+            required=True,
+            value=current.model,
+            placeholder="gpt-4o-mini / fast cheap model",
+        )
+        self.api_key = discord.ui.InputText(
+            label="API key (leave blank to keep saved key)",
+            style=discord.InputTextStyle.long,
+            required=not bool(current.api_key),
+        )
+        self.mode = discord.ui.InputText(
+            label="Mode: on, shadow (log only), or off",
+            required=True,
+            value=current_mode,
+            placeholder="on",
+        )
+        self.daily_limit = discord.ui.InputText(
+            label="Daily call limit",
+            required=False,
+            value=str(current.daily_call_limit),
+            placeholder=str(DEFAULT_DAILY_CALL_LIMIT),
+        )
+        for item in (self.base_url, self.model, self.api_key, self.mode, self.daily_limit):
+            self.add_item(item)
+
+    async def callback(self, interaction: discord.Interaction):
+        mode = self.mode.value.strip().lower()
+        if mode not in {"on", "shadow", "off"}:
+            await interaction.response.send_message(
+                "mode must be `on`, `shadow`, or `off`.", ephemeral=True
+            )
+            return
+        store.set_setting("jev_base_url", self.base_url.value.strip().rstrip("/"))
+        store.set_setting("jev_model", self.model.value.strip())
+        key_val = self.api_key.value.strip()
+        if key_val:
+            store.set_setting("jev_api_key", key_val)
+        store.set_setting("jev_enabled", "false" if mode == "off" else "true")
+        store.set_setting("jev_shadow_mode", "true" if mode == "shadow" else "false")
+        raw_limit = self.daily_limit.value.strip()
+        if raw_limit.isdigit() and int(raw_limit) > 0:
+            store.set_setting("jev_daily_limit", raw_limit)
+        await interaction.response.send_message(
+            f"jev configuration saved (mode: {mode}).", ephemeral=True
+        )
+
+
 def setup(bot: discord.Bot) -> None:
     global store, runtime, _bot, _guild_id
 
@@ -1104,10 +1444,12 @@ def setup(bot: discord.Bot) -> None:
         is_public = _is_public_channel(message.channel)
         is_self = _bot.user is not None and message.author.id == _bot.user.id
         opt_status = None if is_self else store.opt_status(message.author.id)
+        stored_msg: StoredMessage | None = None
         if is_public and (is_self or opt_status == "in"):
             if not is_self:
                 store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
-            store.add_message(_stored(message, is_bot=is_self))
+            stored_msg = _stored(message, is_bot=is_self)
+            store.add_message(stored_msg)
         if message.author.bot:
             return
 
@@ -1128,6 +1470,8 @@ def setup(bot: discord.Bot) -> None:
                 message.content, store.get_summon_words(message.author.id)
             )
         if not (mentioned or summon_matched):
+            if is_public and opt_status == "in" and stored_msg is not None:
+                _enqueue_jev_message(message.channel, stored_msg)
             return
 
         parent = await _replied_to(message)
@@ -1586,6 +1930,12 @@ def setup(bot: discord.Bot) -> None:
             return
         await ctx.send_modal(_PagesModal())
 
+    @admin_group.command(name="jev", description="Configure Jev autonomous reaction spotter")
+    async def admin_jev(ctx: discord.ApplicationContext):
+        if not await admin_only(ctx):
+            return
+        await ctx.send_modal(_JevModal())
+
     @admin_group.command(name="skills", description="List the skills the agent can load")
     async def admin_skills(ctx: discord.ApplicationContext):
         if not await admin_only(ctx):
@@ -1602,6 +1952,18 @@ def setup(bot: discord.Bot) -> None:
         config = _config()
         api_key = config.api_key
         stats = store.stats()
+        jev_cfg = _jev_config()
+        jev_stats = store.jev_daily_stats()
+        if jev_cfg.configured:
+            jev_mode = "shadow" if jev_cfg.shadow_mode else "on"
+            jev_line = (
+                f"jev: {jev_mode} ({jev_cfg.model}, {jev_stats['calls']}/{jev_cfg.daily_call_limit} calls 24h: "
+                f"{jev_stats['candidates']} flagged, {jev_stats['reacted']} reacted, {jev_stats['vetoed']} vetoed)"
+            )
+        elif jev_cfg.base_url or jev_cfg.model or jev_cfg.api_key:
+            jev_line = "jev: off"
+        else:
+            jev_line = "jev: not configured"
         admin_count = len(set(store.list_admins()) | _env_admin_ids())
         await ctx.respond(
             "\n".join(
@@ -1612,6 +1974,7 @@ def setup(bot: discord.Bot) -> None:
                     f"exa key: {'set' if config.exa_api_key else 'not set (keyless search, rate limited)'}",
                     f"pages: {config.pages_project} ({'cloudflare configured' if config.cloudflare_account_id and config.cloudflare_api_token else 'cloudflare not configured'})",
                     f"pages domain: {config.pages_domain or 'not set'}",
+                    jev_line,
                     f"admins: {admin_count}",
                     f"users in: {stats['users_in']}, users out: {stats['users_out']}",
                     f"messages: {stats['messages']}, memories: {stats['memories']}",
