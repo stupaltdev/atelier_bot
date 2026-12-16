@@ -7,6 +7,6 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --experimental-strip-types --test site-publisher.test.ts discord-files.test.ts coding-workspace.test.ts restricted-shell.test.ts"
+    "test": "node --experimental-strip-types --test --test-concurrency=1 site-publisher.test.ts discord-files.test.ts coding-workspace.test.ts restricted-shell.test.ts screenshot-renderer.test.ts"
   }
 }

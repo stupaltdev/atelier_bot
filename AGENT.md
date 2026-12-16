@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `run_shell`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -75,8 +75,9 @@ the job, with the worker's summary and the files attached. A flat set of up to 1
 Anything nested or bigger goes as one zip, within 8 MiB. Nib hears about the finished job on that channel's next turn,
 so a follow-up ("add X to that") can pass `continue_job` and start from the earlier job's files.
 
-- Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search` and
-  `web_fetch`. They cannot run, install, or test anything, and every path stays inside the job's workspace,
+- Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search`,
+  `web_fetch`, `load_skill`, and `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`).
+  They cannot run, install, or execute code, and every path stays inside the job's workspace,
   `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
 - At most 5 jobs run at once, one per turn, each up to 20 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
@@ -111,7 +112,7 @@ plus optional `.md`/`.txt` reference files. Their names and descriptions go into
 loads one with the `load_skill` tool when a message matches. `load_skill` can only read `.md`/`.txt` files
 inside skill folders, nothing else on disk.
 
-- Bundled: `atelier_agent/skills/` (ships `atelier`: Atelier server lore, members, projects, culture, design references, and house slang).
+- Bundled: `atelier_agent/skills/` (ships `atelier`: Atelier server lore, members, projects, culture, design references, and house slang; and `astral-design`: frontend design, implementation, and visual review workflow using `render_screenshot`).
 - Your own: `data/skills/<name>/SKILL.md` (or under `ATELIER_DATA_DIR`). Same name overrides a bundled skill.
 - `/agentadmin skills` lists what's installed. New skills apply on the next turn, no restart needed.
 

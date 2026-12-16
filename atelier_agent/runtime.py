@@ -6,11 +6,13 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agent_skills import load_skills, skills_prompt
 from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT, WORKER_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
@@ -47,9 +49,9 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,start_coding_task,start_website_task,run_shell"
-# Coding workers write files in their own job workspace and can research; they cannot run anything.
-WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell"
+# Coding workers write files in their own job workspace, can research/load skills, and can render static HTML/CSS screenshots; they cannot run code.
+WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot"
 BASE_FLAGS = [
     "--mode",
     "rpc",
@@ -327,6 +329,8 @@ class AgentRuntime:
         agent_dir = self._prepare_agent_dir(config)
         env = self._base_env(config, agent_dir)
         env["ATELIER_JOB_DIR"] = str(work)
+        skill_index = skills_prompt(load_skills(config.skill_dirs)) if config.skill_dirs else ""
+        worker_system = WORKER_PROMPT + ("\n" + skill_index + "\n" if skill_index else "")
         args = [
             self.pi_bin,
             *WORKER_FLAGS,
@@ -335,7 +339,7 @@ class AgentRuntime:
             "--model",
             config.model,
             "--system-prompt",
-            WORKER_PROMPT,
+            worker_system,
             "--session-dir",
             str(session),
             "-e",
@@ -723,6 +727,7 @@ class AgentRuntime:
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         env["ATELIER_DB"] = config.db_path
         env["ATELIER_SKILL_DIRS"] = os.pathsep.join(config.skill_dirs)
+        env["ATELIER_PYTHON"] = sys.executable
         guild_id = _resolve_guild_id(config)
         if guild_id:
             env["ATELIER_GUILD_ID"] = str(guild_id)
