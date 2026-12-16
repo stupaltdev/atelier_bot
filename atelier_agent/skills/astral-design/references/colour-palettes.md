@@ -1,7 +1,6 @@
 # Colour Palettes
 
-Use these when no existing project palette is available.
-**Always check for existing colours first** (Tailwind config, CSS variables, design tokens).
+Check project tokens, supplied material and the brief first. For original work, derive colours from the subject, lighting and desired mood. These tables are optional starting points for work screens. Check contrast before assigning colours to text or controls.
 
 ## Dark Palettes
 

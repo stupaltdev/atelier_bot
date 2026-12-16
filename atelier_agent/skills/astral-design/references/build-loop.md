@@ -1,95 +1,54 @@
-# Build Loop
+# Build loop
 
-Follow these steps in order. Do not skip the screenshot step. Passing scripted checks does not prove the page looks right: one build passed 48 checks while every column heading was drawn on top of the others.
+## 1. Decide briefly
 
-## Step 1. Fill the spec card
+For a new design, compare three distinct compositions privately as described in the skill. Keep a short working note for the winner. For a review or small fix, start with the current design and the requested change. Use the brief to fill these in.
 
-Write this down before coding. Every blank must be concrete. If a blank needs a word like "modern", "clean" or "bold", replace it with something measurable.
+- Audience, main action or experience, real content that must be visible first.
+- What dominates the opening, how the eye moves and what changes next. Which decision makes this unmistakably about this subject?
+- Visual medium, type, colour and the detail worth spending time on. For a tool, identify the comparison or state change that deserves that care.
+- Desktop arrangement and phone recomposition. Set a measurable target at 390×844, such as the selected route and fare visible together or the first work sample beginning before y600.
+- Relevant breakpoints, states and recovery path.
 
-```text
-Primary action:      [verb + object, e.g. "match a bank line to a ledger entry"]
-Primary information: [e.g. "signed amount, date, status"]
-Register:            [operational | structured | expressive]
-Cue:                 [physical/cultural reference, e.g. "railway timetable diagram"]
-Palette:             [project tokens | palette name | 3 inks: paper, ink, accent]
-Type:                [display face + text face | one sans + mono]
-Grid at 1200:        [region grid-column a/b, region b/c ...]
-Exception:           [none | element crosses X into reserved Y; job it does]
-Whimsy:              [none | one original SVG of Z]
-Mobile target:       [at 390x844: what is fully visible, e.g. "3 rows by y844"]
-Breakpoints:         [e.g. <=600px, >=1100px]
-States:              [selected, empty, disabled, error, loading ...]
-```
+Keep this internal. Build one direction. For a review-only request, capture and diagnose within scope.
 
-## Step 2. Build
+## 2. Build the decisive part first
 
-- Build to the spec card. Do not add elements that are not on it.
-- Write grid spans as `grid-column: start / end`.
-- Give every control a min and max size.
-- Let content set height. Do not use `100vh`.
-- Reserve space for anything rotated, overhanging or sticky.
+- Start with the real content and the most important visual or working control. Give it space in layout. Make the next section or state feel connected. Test the shape of actual words, including a long label.
+- Choose intrinsic flow, flex, grid, a scene with its own coordinates or a combination. Align comparable values on shared tracks. Reserve space for art, transforms and sticky controls. Let text reflow and keep touch targets around 44px. Avoid fixed heights that clip content.
+- Use local assets and relative paths. Render a complete, meaningful first frame in HTML/CSS/SVG. Keep functional controls and text outside decorative layers. Provide accessible names, hide purely decorative art from assistive technology and keep it from intercepting input.
 
-## Step 3. Capture screenshots
+## 3. Capture both sizes each round
 
-Take both captures after every build or revision using `render_screenshot`, then inspect the returned PNG images carefully:
+Use `render_screenshot` with `width: 1200, height: 900` and `width: 390, height: 844`. Supply `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Check `full_page: true` for the rhythm below the fold (up to 4000px). Use `color_scheme: "dark"` for supported dark themes. Check 360, 768 and either side of a breakpoint where tracks, order or visibility change significantly.
 
-- Desktop viewport: `render_screenshot` with `width: 1200, height: 900` (and `path: "index.html"` in a workspace, or `site: "<name>"` for a saved site, or inline `html`)
-- Mobile viewport: `render_screenshot` with `width: 390, height: 844`
-- Optional full-page check: pass `full_page: true` to inspect everything below the fold, and `color_scheme: "dark"` to check dark-mode `@media (prefers-color-scheme: dark)` styles.
+The offline Blitz renderer reads local assets under the site subpath. Remote fonts and images cannot load, `float` behaves like a block and JS never runs. A fallback font can change line breaks. Check source before attributing a rendering difference to the live site.
 
-`render_screenshot` uses a lightweight static HTML/CSS engine (Blitz: Stylo + Taffy + Parley + vello) with local workspace assets loaded offline and no JavaScript execution. Know its limits before calling something a defect:
+## 4. Look twice
 
-- Pages render as if served under `/<site-name>/`, so root-absolute links (`/style.css`) fail exactly like they would live. Fix them to relative paths.
-- Remote URLs (Google Fonts, CDN CSS, hotlinked images) never load, and missing font families fall back to Inter. A wrong font here may only mean the font is remote.
-- CSS `float` is not laid out (floated boxes render as normal blocks). Use flexbox or grid; don't chase float artifacts.
-- Blitz is pre-1.0: close to browsers, not pixel-perfect. Judge layout, spacing, hierarchy and collisions, not sub-pixel differences.
- If a page renders key UI state via JS on load, ensure the static HTML renders meaningful initial content (or inspect a static snapshot) and note what JS-driven interactions were not visually executed. If you cannot capture images, say so in the report. Do not claim visual review you did not do.
+**First, judge the design.** Inspect both returned images when available. At thumbnail size, where does your eye land? Is the subject or task clear? At full size, look at line endings, edges, detail, contrast and the handoff into the next section. Compare the result to your working note. Check a second state or screen. A technically tidy but interchangeable page needs a design pass.
 
-## Step 4. Measure
+**Then, check the mechanics.** Read `content_height`, `overflow_x`, collision pairs and landmark coordinates. Compare the target to the actual y-positions. Check visible text, controls and focus clearance. Rotated boxes and clipped artwork can trigger false positives. Investigate against the image and source before changing layout. A measurement error means the check is inconclusive.
 
-Every `render_screenshot` call automatically computes layout measurements from the rendered box tree and returns them alongside the PNG:
+If the tool returns **only text**, use the measurements and read the HTML, SVG and CSS. Trace the first visible elements, sizes, breakpoints and state changes. Check whether the intended focal element is present and has space, whether its identifying details exist and whether it survives on phones. Distinguish source estimates from measured landmarks. Report visual appearance as unverified.
 
-- **Viewport & content height** (`content_height` vs viewport height, so you can spot dead space or buried first-viewport items)
-- **Horizontal overflow** (`overflow_x` plus any elements whose right edge exceeds the viewport width; children of an intentional `overflow: hidden` or horizontal scroller also show up here, so confirm in the screenshot)
-- **Text collisions** (pairs of non-nested text elements whose middle 60% line boxes overlap; rotated elements can produce false hits because boxes are axis-aligned, so treat each hit as something to verify in the screenshot)
-- **Landmark y-positions** (top/bottom `y` coordinates of headers, nav, main, headings and footer so you can verify mobile first-viewport targets like `y844`)
+## 5. Revise the cause and recapture
 
-Also check 360px and 768px (or widths on either side of any custom breakpoint) when a layout has non-trivial responsive transitions.
+Keep what works. Fix concrete issues within the brief. For a new design or requested restyle, change composition if the idea is missing. Translate the observation into a specific edit, for example
 
-## Step 5. Critique yourself mechanically
-
-Look at each screenshot and write findings as defect -> exact fix. Never write a fix like "improve hierarchy", "tighten", "make it pop" or "more dynamic".
-
-| Seen in screenshot | Exact fix |
+| Observation | Possible edit |
 |---|---|
-| Header labels stacked on top of each other | Scope `grid-area` to row children only, so header cells auto-place in DOM order |
-| First item too far down on mobile | At `<=600px`: crop illustration to 136px high, heading band 72px, remove duplicate masthead metadata |
-| Small text looks thin or faint | 14px/18px, `font-weight: 600`, `letter-spacing: 0`, full-opacity ink |
-| Pads or tiles huge on narrow phones | At that breakpoint: `aspect-ratio: auto; height: 44px; row-gap: 4px` |
-| Region widths wrong | Set explicit lines, e.g. `form 1/10; summary 10/13; title 1/4; fields 4/10` |
-| Button misaligned with fields | Start the action on the same grid line as the inputs |
-| Large empty band under short content | Remove fixed `min-height` on that region; place controls 24px after content |
-| Same action repeated on every row | Remove per-row buttons; one action in a selection strip |
-| Selected option looks like the buy button | Give selection an outline or tint, keep solid fill for the primary action |
-| Rotated or overlapping element covers text | Move it to reserved space, or `scale(.72)` on phones with `transform-origin` set |
-| Detail panel far below list on mobile | On select, focus detail heading (`tabindex="-1"`) and scroll to it; add 44px "Back to selected" button |
+| First work appears after a full screen of biography | Open with the actual work and place the introduction in its negative space or after it |
+| The subject is an interchangeable blob | Redraw its contour and two identifying interior features from the subject, then crop around those features |
+| Every section has the same weight | Give the strongest item a full spread and group secondary material into a compact index |
+| Phone loses the main image | Reframe the SVG around the subject with a phone crop and reserve an in-flow caption |
+| Header and values collide | Put labels and values on the same explicit grid tracks and reset spans at the narrow breakpoint |
+| Action disappears below a long list | Bring detail into view on selection, move focus to its heading and offer a return to the selected item |
 
-## Step 6. Revise
+Compare the same content, filters, selection, scroll position and viewport. Recheck both sizes after edits. Stop after three rounds and identify remaining issues.
 
-- List what worked and must not change.
-- Apply only the fixes from step 5.
-- Go back to step 3.
-- Stop after three rounds. List remaining defects in the report instead of redesigning.
+## 6. Verify and report
 
-## Step 7. Report
+Check the main action and recovery, keyboard, touch, focus, reduced motion, long content and relevant selected, disabled, empty, loading and error states. Trace JS in source when execution is unavailable. Label simulated outcomes. Use the [review checklist](../examples/review-checklist.md).
 
-Keep it short and factual:
-
-```text
-Built: [file(s)], register, cue.
-Verified at 390 and 1200: [measurements, e.g. "first row y547; 3 rows end y815"].
-Collisions: none | [list]. Overflow: none | [width].
-Interactions tried: [list].
-Not tested: [list].
-Remaining defects: [list].
-```
+Follow the task's reply format. Keep the result brief, include relevant measurements and distinguish what you saw, measured, read in code or could not check. Never claim to have seen an unavailable image or exercised a JS interaction through a static render.

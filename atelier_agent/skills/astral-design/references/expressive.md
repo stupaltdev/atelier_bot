@@ -1,53 +1,35 @@
-# Structured and Expressive Registers
+# Art direction for expressive and structured work
 
-For products where personality helps people recognise and use the product. The shared grid, type floors and verification rules still apply.
+Start with a verb from the experience. What would a person do with the real thing? Unfold, tune, compare, follow, cut, collect, listen, peek. Let that action suggest how content occupies space. A quiet, typographic composition can be as daring as an illustrated world.
 
-## Clean, chaotic, organised
+## Invent the layout
 
-| Trait | Mechanics |
-|---|---|
-| Organised | 12-column grid with explicit lines, 8px rhythm, shared tracks, readable contrast |
-| Chaotic | One named exception: crossing a seam, an overhang into a reserved gutter, one rotated tag, an oversized typographic anchor in reserved space |
-| Clean | No gradients, floating shadows, rounded card bloat, filler icons or marketing copy |
+Imagine a solid black shape for the most important thing. Where is it, how big is it, what touches it and where does the eye go next? Change the answers across your three thumbnails. These are independent choices to explore, never a preset menu.
 
-Chaos is a positioned exception to a predictable system, not a collection of effects.
+- **Spatial logic.** A continuous scene with a clearing for words, a tightly cropped object that runs off an edge, a field of tiny objects with one expanded, a sequence of frames with a sudden close-up, a single line of type that becomes the navigation. Let the actual content suggest another geometry.
+- **Visual medium.** Documentary imagery from supplied material, painted light and shadow, type cut from a solid, a working instrument, a precise drawing, a deliberately crude doodle, a live example of the product. Pick a medium you can execute convincingly with available assets.
+- **Pace.** Immediate immersion, a joke with a delayed punchline, brisk comparison, slow reading with occasional interruptions, or a compact tool that changes in place. Plan the second view too. A stack of identical title, paragraph and image sections flattens the story.
 
-## Exception catalogue
+### Same subject, different visual worlds
 
-Pick one. Each worked in testing because it also carried meaning.
+Consider a site about tidal pools. Three briefs could produce entirely different pages.
 
-| Product | Exception | Job it does |
-|---|---|---|
-| Botanical storefront | Branch drawing crosses the illustration divider into whitespace | Identifies the exact cultivar |
-| Architecture essay | Caption straddles the drawing frame border | Ties annotation to the figure |
-| Night train planner | Selected route line crosses the gutter into the fare row | Shows which train the fare belongs to |
-| Courier dispatch | Selected-address strip crosses the map edge | Links map selection to the delivery action |
-| Drum sequencer | BPM numeral crosses a hardware divider | Makes tempo the dominant reading |
-| Festival timetable | Rotated date ticket overlaps an artwork seam | Carries the event dates |
-| Recipe | Tilted prep-time label straddles the illustration seam | Answers "how long?" at a glance |
+- **For children exploring a shore**, look straight down into a rock pool. Cluster creatures around a bright opening in the water. A tap reveals the animal's name and brings its markings into close-up. On a phone, bring the pool closer and move the names into a reachable list linked to the same creatures.
+- **For a poet**, set a single verse in a narrow column surrounded by inky space. Let the changing indent of successive lines trace the retreat of water. The last line leaves just a glint of silver at the margin. Preserve the poem's actual words and breaks.
+- **For field observers**, put the next safe observation window and site selector on a common time axis. Keep the selected time visible as the observer moves between stations. Use verified tide data and accessible text values.
 
-## Whimsy budget
+Borrow the reasoning. Invent imagery from the requested subject. If building a portfolio, show a piece of the person's work at compelling scale right away. If no work was supplied, make an honest original study from the brief or let the typography itself perform. Never invent client credits, testimonials or project results.
 
-- Expressive register only, and only when the subject isn't clinical, financial or administrative.
-- One original, subject-specific illustration or interaction: a hand-inked pancake stack, a sectional drawing with human-scale figures, an op-art poster panel.
-- The illustration should explain, identify or navigate. Remove it and check the page still works.
-- Never add decorative elements to fill space.
+## Spend the detail where it will be seen
 
-## Type pairing
+A memorable composition should survive a squint. Then reward a second look. Work from large to small and finish the chosen medium.
 
-- One display face that fits the cue (condensed poster type, botanical serif, Swiss grotesk) with one text face.
-- Small sans metadata is where models fail: check that it renders at weight 600 or more and 12px or larger, not as a hairline fallback.
-- Keep scaled quantities in the quantity cell and nouns in the name cell (`4` | `large eggs, separated`).
+- **Illustration.** Draw a recognisable contour with specific proportions and irregularities. Add interior structure, overlaps, contact shadows and a few sharp highlights consistent with a single light source. For example, a cut citrus fruit needs a thick rind, unequal translucent segments, a fibrous centre and tiny juice vesicles that follow each segment. A labelled circle reads as a placeholder. Use SVG `viewBox`, grouped paths, `clipPath` for local texture and `defs`/`use` for varied repeats. Give each SVG unique IDs. Keep essential labels in HTML.
+- **Type as image.** Compose a real word or phrase. Fit the line lengths to a shape, vary weight or width with intent, cut a custom ligature or let a descender guide the eye to the work. Use fluid sizes with `clamp()` and explicit breaks only where they hold on small screens. Keep a semantic, readable version. Avoid relying on an unavailable font.
+- **Colour and material.** Decide where the light comes from and which surface catches it. Try rich adjacent hues, a luminous colour field with a dark cutout, bleached highlights against deep shadows, or a nearly monochrome relief. Local gradients, reflection, grain, transparency and glow can describe a material. Concentrate them at the focal point and leave quiet areas. Keep text on reliable contrast.
+- **Motion and response.** Let a selection, scroll position or gesture change something meaningful. A print preview might register its separate ink layers as a colour is selected. Align the resting and active frames, make the end state useful, and give immediate keyboard and touch feedback. Use CSS transitions or small JS enhancements. Respect `prefers-reduced-motion` and keep content visible without animation.
+- **Continuity.** Echo a visual decision in another scale or state. The irregular cut of a ticket could shape both the opening artwork and the chosen seat in the seating plan. Change its role as the visitor proceeds. Finish prompts, empty states and endings with the same care.
 
-## Responsive
+## Test the idea against the page
 
-- Change the diagram's axis instead of shrinking it: a horizontal railway timeline becomes vertical at 390px.
-- Crop illustrations on phones (for example to 136px high) so the task starts in the first viewport.
-- Scale rotated elements on phones (`transform: rotate(-6deg) scale(.72)`, `transform-origin: top right`) and reserve their overhang.
-
-## Cue statements that worked
-
-- "Make it a screenprinted gig poster: warm paper, black ink, vermilion; huge left-aligned condensed masthead beside original op-art SVG."
-- "Physical cue: vintage botanical plate with an original detailed branching SVG; drawing crosses one vertical hairline into whitespace only."
-- "Use a railway diagram AS the navigation."
-- "Swiss editorial spread: 12 columns, asymmetric headline and figure, 1px rules, 58 to 68 character measure."
+Would a screenshot still be worth keeping if all effects stopped? Can the viewer recognise the subject without a caption? Does the phone retain the best part? If the most interesting thing is a tiny illustration in a box, try changing the silhouette of the entire section around it. If everything shouts, quiet the surroundings. If the layout works and the art looks schematic, refine the actual contours, lettering or material before adding more UI.
