@@ -23,7 +23,17 @@ Keep this internal. Build one direction. In a website workspace, call `write_fil
 
 Capture the same revision twice with `render_screenshot`, first at `width: 1200, height: 900`, then immediately at `width: 390, height: 844`. Use `path: "index.html"` in a workspace, `site: "<name>"` for a saved site or inline `html`. Inspect both openings before zooming in on an individual detail. Check `full_page: true` for the rhythm below the fold (up to 4000px). Use `color_scheme: "dark"` for supported dark themes. Check 360, 768 and either side of a breakpoint where tracks, order or visibility change significantly.
 
-The offline Blitz renderer reads local assets under the site subpath. Remote fonts and images cannot load, `float` behaves like a block and JS never runs. A fallback font can change line breaks. Check source before attributing a rendering difference to the live site.
+The offline Blitz renderer reads local assets under the site subpath. JS never runs and remote fonts and images never load, so a fallback font can change line breaks. It renders gradients (including conic), `clip-path`, `mask-image`, `mix-blend-mode`, `filter: blur()`/`drop-shadow()`, transforms, `box-shadow`, `text-shadow`, `background-clip: text`, local `@font-face` and SVG paths, gradients and patterns. It does **not** render these, even though browsers do:
+
+| Missing in the screenshot | What to do |
+|---|---|
+| Anything drawn or inserted by JS | Put the artwork and text in markup; let JS enhance it |
+| `backdrop-filter`, `-webkit-text-stroke`, `writing-mode`, `float`/`shape-outside`, SVG filter primitives such as `feTurbulence` | Fine as enhancements, but check the fallback still reads; don't build the focal point on them |
+| SVG `<text>` without an explicit `font-family` (renders as symbol glyphs) | Always set `font-family` on SVG text, or keep essential words in HTML |
+| `<use>` pointing at a symbol in a *different* `<svg>` element | Keep `<defs>` and `<use>` inside the same SVG |
+| A tiled SVG or data-URI `background-image` (draws once) | Use a CSS gradient pattern or an SVG `<pattern>` |
+
+Check source before attributing a rendering difference to the live site, and don't "fix" a page that only looks wrong because of a gap in this table.
 
 ## 4. Look twice
 

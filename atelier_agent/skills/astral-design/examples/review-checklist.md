@@ -6,6 +6,7 @@ Use applicable checks. Keep evidence for a review, and flag anything unverified.
 
 - [ ] The opening delivers the experience or decision the user asked for. Existing product cues and necessary behaviour survive.
 - [ ] A new design has a recognisable composition even with the title covered. A change of nouns and colours would require rethinking the layout.
+- [ ] The desktop opening, described as one plain layout sentence, is not title-left/art-right, centred title over a picture, or hero → fact strip → cards → CTA.
 - [ ] At thumbnail size the eye finds the subject or main task. At reading size the order and grouping are clear.
 - [ ] Close inspection rewards attention through specific lettering, imagery, material, data alignment or interaction. The visual idea develops in a later section or state.
 - [ ] Supporting areas give the focal point room. Effects, labels and controls earn their place. No fake claims, filler or prompt fragments.

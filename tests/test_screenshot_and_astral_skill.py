@@ -166,6 +166,18 @@ body { font-family: sans-serif; position: relative; }
             self.assertEqual(im.getpixel((380, 1100))[:3], (17, 17, 17))
 
 
+    def test_remote_stylesheet_link_does_not_blank_the_render(self):
+        html = """<!doctype html><html><head>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="//cdn.example.com/x.css">
+        <style>html,body{margin:0;background:#fe9;font:40px Fraunces,serif}</style>
+        </head><body><h1 id="title">Remote font fallback</h1></body></html>"""
+        res = render_screenshot(html=html, width=600, height=300)
+        self.assertGreater(res["content_height"], 0)
+        with Image.open(io.BytesIO(base64.b64decode(res["data_base64"]))) as im:
+            self.assertEqual(im.getpixel((590, 290))[:3], (255, 238, 153))
+
 class ScreenshotLimitsTests(unittest.TestCase):
     def test_full_page_taller_than_engine_limit_is_cropped_not_failed(self):
         res = render_screenshot(
