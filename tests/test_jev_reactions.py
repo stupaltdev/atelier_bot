@@ -1,5 +1,5 @@
-import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -37,8 +37,8 @@ def _msg(
     )
 
 
-class JevParsingAndFormattingTests(unittest.TestCase):
-    def test_truncate_and_format_batch(self):
+class JevSystemOnePayloadAndDecisionTests(unittest.TestCase):
+    def test_truncate_and_build_systemone_request(self):
         long_text = "hello   world\n\n" + ("a" * 300)
         truncated = jev.truncate_message(long_text, max_chars=40)
         self.assertLessEqual(len(truncated), 40)
@@ -46,60 +46,106 @@ class JevParsingAndFormattingTests(unittest.TestCase):
         self.assertNotIn("\n", truncated)
 
         msgs = [_msg(i, f"message {i} " + ("x" * 100), author_id=101) for i in range(1, 15)]
-        batch_text, valid_ids = jev.format_batch(
+        payload, key_to_id = jev.build_systemone_request(
             msgs,
+            model="jev-latest",
             channel_name="general",
             profiles={101: ("Juni", "juniper")},
             max_chars=50,
             max_messages=5,
         )
-        self.assertEqual(valid_ids, {10, 11, 12, 13, 14})
-        self.assertIn("Channel: #general", batch_text)
-        self.assertIn("[msg:14] Juni:", batch_text)
-        self.assertNotIn("[msg:9]", batch_text)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["model"], "jev-latest")
+        self.assertEqual(payload["state"]["channel"], "#general")
+        self.assertEqual(list(key_to_id.values()), [10, 11, 12, 13, 14])
+        self.assertEqual(payload["state"]["messages"]["m5"]["author"], "Juni")
+        self.assertLessEqual(len(payload["state"]["messages"]["m5"]["text"]), 50)
+        self.assertIn("has_standout", payload["questions"])
+        self.assertIn("sob", payload["questions"])
+        self.assertIn("checkmark", payload["questions"])
+        self.assertIn("clock", payload["questions"])
+        self.assertIn("pick", payload["questions"])
+        self.assertEqual(payload["questions"]["pick"]["type"], "choice")
 
-    def test_parse_jev_response_validation(self):
-        valid_ids = {1001, 1002}
-        self.assertIsNone(jev.parse_jev_response('{"react": false}', valid_ids))
+        # Single-message batch omits the choice question.
+        single_payload, single_map = jev.build_systemone_request([_msg(77, "shipped it")])
+        self.assertEqual(single_map, {"m1": 77})
+        self.assertNotIn("pick", single_payload["questions"])
 
-        cand = jev.parse_jev_response(
-            '```json\n{"react": true, "message_id": "1002", "hint": "clock", "reason": "got clocked hard", "confidence": 0.92}\n```',
-            valid_ids,
-            min_confidence=0.8,
+    def test_decide_from_answers_truth_table(self):
+        key_to_id = {"m1": 1001, "m2": 1002}
+
+        # Null-case guard: low has_standout rejects even if a category is high.
+        self.assertIsNone(
+            jev.decide_from_answers(
+                {
+                    "has_standout": {"type": "noul", "noul": 0.4},
+                    "sob": {"type": "noul", "noul": 0.95},
+                    "checkmark": {"type": "noul", "noul": 0.1},
+                    "clock": {"type": "noul", "noul": 0.1},
+                    "pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
+                },
+                key_to_id,
+            )
+        )
+
+        # Clock requires the extra-high clock_threshold (0.88).
+        self.assertIsNone(
+            jev.decide_from_answers(
+                {
+                    "has_standout": {"type": "noul", "noul": 0.9},
+                    "sob": {"type": "noul", "noul": 0.5},
+                    "checkmark": {"type": "noul", "noul": 0.1},
+                    "clock": {"type": "noul", "noul": 0.84},
+                    "pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
+                },
+                key_to_id,
+            )
+        )
+
+        # Clear clock hit picks m2.
+        cand = jev.decide_from_answers(
+            {
+                "has_standout": {"type": "noul", "noul": 0.94},
+                "sob": {"type": "noul", "noul": 0.82},
+                "checkmark": {"type": "noul", "noul": 0.05},
+                "clock": {"type": "noul", "noul": 0.93},
+                "pick": {"type": "choice", "choice": "m2", "confidence": 0.91},
+            },
+            key_to_id,
         )
         self.assertIsNotNone(cand)
         self.assertEqual(cand.message_id, 1002)
         self.assertEqual(cand.hint, "clock")
-        self.assertAlmostEqual(cand.confidence, 0.92)
+        self.assertAlmostEqual(cand.confidence, 0.93)
 
-        # Hallucinated message ID not in batch is rejected.
+        # Low pick confidence rejects multi-message batch.
         self.assertIsNone(
-            jev.parse_jev_response(
-                '{"react": true, "message_id": 9999, "hint": "sob", "reason": "funny", "confidence": 0.95}',
-                valid_ids,
+            jev.decide_from_answers(
+                {
+                    "has_standout": {"type": "noul", "noul": 0.92},
+                    "sob": {"type": "noul", "noul": 0.91},
+                    "checkmark": {"type": "noul", "noul": 0.1},
+                    "clock": {"type": "noul", "noul": 0.1},
+                    "pick": {"type": "choice", "choice": "m1", "confidence": 0.45},
+                },
+                key_to_id,
             )
         )
-        # Confidence below threshold is rejected.
-        self.assertIsNone(
-            jev.parse_jev_response(
-                '{"react": true, "message_id": 1001, "hint": "sob", "reason": "maybe", "confidence": 0.5}',
-                valid_ids,
-                min_confidence=0.8,
-            )
-        )
-        # Invalid JSON is rejected.
-        self.assertIsNone(jev.parse_jev_response("not json at all", valid_ids))
 
 
 class JevHttpClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_evaluate_batch_with_400_response_format_fallback(self):
+    async def test_evaluate_batch_calls_typesafe_systemone(self):
         cfg = jev.JevConfig(
             enabled=True,
-            base_url="https://api.typesafe.example/v1",
-            api_key="sk-test",
-            model="fast-mini",
+            base_url="https://api.typesafe.ai",
+            api_key="ts-test-key",
+            model="jev-latest",
         )
-        msgs = [_msg(42, "just shipped the whole rewrite in one night")]
+        msgs = [
+            _msg(41, "working on the rewrite"),
+            _msg(42, "just shipped the whole rewrite in one night"),
+        ]
 
         class FakeResp:
             def __init__(self, status: int, body: dict | str):
@@ -122,30 +168,35 @@ class JevHttpClientTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeSession:
             def post(self, url, headers=None, json=None, timeout=None):
-                calls.append((url, json))
-                if len(calls) == 1:
-                    return FakeResp(400, "response_format unsupported")
+                calls.append((url, headers, json))
                 return FakeResp(
                     200,
                     {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": '{"react": true, "message_id": "42", "hint": "checkmark", "reason": "big ship", "confidence": 0.91}'
-                                }
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 120, "completion_tokens": 24},
+                        "model": "jev-1.16.0",
+                        "answers": {
+                            "has_standout": {"type": "noul", "noul": 0.92},
+                            "sob": {"type": "noul", "noul": 0.15},
+                            "checkmark": {"type": "noul", "noul": 0.94},
+                            "clock": {"type": "noul", "noul": 0.12},
+                            "pick": {
+                                "type": "choice",
+                                "choice": "m2",
+                                "confidence": 0.96,
+                                "probabilities": {"m1": 0.04, "m2": 0.96},
+                            },
+                        },
+                        "usage": {"input_tokens": 240, "output_tokens": 38},
                     },
                 )
 
         res = await jev.evaluate_batch(cfg, msgs, session=FakeSession())
         self.assertIsNone(res.error)
-        self.assertEqual(len(calls), 2)
-        self.assertIn("response_format", calls[0][1])
-        self.assertNotIn("response_format", calls[1][1])
-        self.assertEqual(res.prompt_tokens, 120)
-        self.assertEqual(res.completion_tokens, 24)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "https://api.typesafe.ai/v1/systemone")
+        self.assertEqual(calls[0][1]["Authorization"], "Bearer ts-test-key")
+        self.assertEqual(calls[0][2]["model"], "jev-latest")
+        self.assertEqual(res.prompt_tokens, 240)
+        self.assertEqual(res.completion_tokens, 38)
         self.assertIsNotNone(res.candidate)
         self.assertEqual(res.candidate.message_id, 42)
         self.assertEqual(res.candidate.hint, "checkmark")
@@ -160,9 +211,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.store.set_setting("provider", "opencode-go")
         self.store.set_setting("model", "deepseek-v4.1-flash")
         self.store.set_setting("api_key", "sk-nib")
-        self.store.set_setting("jev_base_url", "https://api.typesafe.example/v1")
-        self.store.set_setting("jev_model", "jev-mini")
-        self.store.set_setting("jev_api_key", "sk-jev")
+        self.store.set_setting("jev_api_key", "ts-jev")
         self.store.set_setting("jev_enabled", "true")
         self.store.set_setting("jev_shadow_mode", "false")
 
@@ -216,6 +265,16 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         msg.add_reaction = AsyncMock()
         return msg
 
+    def test_typesafe_api_key_env_defaults_work_out_of_the_box(self):
+        self.store.set_setting("jev_api_key", None)
+        self.store.set_setting("jev_enabled", None)
+        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "ts-env-key"}, clear=False):
+            cfg = cog._jev_config()
+        self.assertTrue(cfg.configured)
+        self.assertEqual(cfg.base_url, "https://api.typesafe.ai")
+        self.assertEqual(cfg.model, "jev-latest")
+        self.assertEqual(cfg.api_key, "ts-env-key")
+
     async def test_shadow_mode_logs_without_waking_nib(self):
         self.store.set_setting("jev_shadow_mode", "true")
         channel = self._make_channel()
@@ -224,7 +283,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cog._jev_buffers[channel.id] = [m]
 
         fake_result = jev.JevResult(
-            candidate=jev.JevCandidate(2001, "sob", "hilarious line", 0.9),
+            candidate=jev.JevCandidate(2001, "sob", "sob=0.90, standout=0.91", 0.9),
             prompt_tokens=80,
             completion_tokens=18,
         )
@@ -261,7 +320,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         cog.runtime.ask_overflow = AsyncMock(side_effect=fake_overflow)
         fake_result = jev.JevResult(
-            candidate=jev.JevCandidate(2002, "checkmark", "shipped milestone", 0.93),
+            candidate=jev.JevCandidate(2002, "checkmark", "checkmark=0.93, standout=0.94", 0.93),
             prompt_tokens=90,
             completion_tokens=20,
         )
@@ -271,7 +330,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         discord_msg.add_reaction.assert_awaited_once_with("✅")
         self.assertEqual(len(captured_turns), 1)
         self.assertIn(prompt.AUTONOMOUS_REACTION_REMINDER, captured_turns[0])
-        self.assertIn("shipped milestone", captured_turns[0])
+        self.assertIn("checkmark=0.93", captured_turns[0])
         stats = self.store.jev_daily_stats()
         self.assertEqual(stats["reacted"], 1)
         self.assertEqual(stats["vetoed"], 0)
@@ -287,7 +346,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         cog.runtime.ask_overflow = AsyncMock(return_value=prompt.NO_REPLY_TOKEN)
         fake_result = jev.JevResult(
-            candidate=jev.JevCandidate(2003, "sob", "false alarm", 0.85),
+            candidate=jev.JevCandidate(2003, "sob", "sob=0.85, standout=0.86", 0.85),
             prompt_tokens=70,
             completion_tokens=15,
         )
@@ -300,7 +359,6 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["vetoed"], 1)
 
     async def test_private_channel_cooldown_and_daily_budget_guards(self):
-        # Private channel is never evaluated.
         priv = self._make_channel(channel_id=501, public=False)
         cog._jev_buffers[priv.id] = [_msg(3001, "secret", channel_id=501)]
         eval_mock = AsyncMock()
@@ -308,7 +366,6 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await cog._flush_jev_channel(priv)
         eval_mock.assert_not_called()
 
-        # Cooldown blocks evaluation.
         pub = self._make_channel(channel_id=502, public=True)
         cog._reaction_cooldowns[pub.id] = time.time()
         cog._jev_buffers[pub.id] = [_msg(3002, "hello", channel_id=502)]
@@ -316,7 +373,6 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await cog._flush_jev_channel(pub)
         eval_mock.assert_not_called()
 
-        # Daily call limit blocks evaluation.
         cog._reaction_cooldowns.clear()
         self.store.set_setting("jev_daily_limit", "1")
         self.store.record_jev_check(1, pub.id, 3, outcome="skip")
@@ -325,7 +381,6 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await cog._flush_jev_channel(pub)
         eval_mock.assert_not_called()
 
-        # Purging channel also removes jev_log rows for that channel.
         self.store.purge_channels([pub.id])
         self.assertEqual(self.store.jev_daily_stats()["calls"], 0)
 
