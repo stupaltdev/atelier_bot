@@ -15,10 +15,12 @@ from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
 from .jev import (
+    DEFAULT_BASE_URL as JEV_DEFAULT_BASE_URL,
     DEFAULT_BATCH_WAIT_SECONDS,
     DEFAULT_DAILY_CALL_LIMIT,
     DEFAULT_MAX_CHARS_PER_MESSAGE,
     DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_MODEL as JEV_DEFAULT_MODEL,
     JevConfig,
     evaluate_batch as jev_evaluate_batch,
 )
@@ -262,16 +264,16 @@ def _parse_float_setting(
 
 
 def _jev_config() -> JevConfig:
-    base_url = _setting("jev_base_url", "JEV_BASE_URL")
-    api_key = _setting("jev_api_key", "JEV_API_KEY")
-    model = _setting("jev_model", "JEV_MODEL")
+    base_url = _setting("jev_base_url", "JEV_BASE_URL") or JEV_DEFAULT_BASE_URL
+    api_key = _setting("jev_api_key", "JEV_API_KEY") or (os.environ.get("TYPESAFE_API_KEY") or "").strip()
+    model = _setting("jev_model", "JEV_MODEL") or JEV_DEFAULT_MODEL
     raw_enabled = _setting("jev_enabled", "JEV_ENABLED").lower()
     if raw_enabled in {"0", "false", "off", "no"}:
         enabled = False
     elif raw_enabled in {"1", "true", "on", "yes", "shadow"}:
         enabled = True
     else:
-        enabled = bool(base_url and api_key and model)
+        enabled = bool(api_key)
     raw_shadow = _setting("jev_shadow_mode", "JEV_SHADOW_MODE").lower()
     shadow_mode = raw_enabled == "shadow" or raw_shadow in {"1", "true", "on", "yes", "shadow"}
     return JevConfig(
@@ -1302,25 +1304,19 @@ class _PagesModal(discord.ui.Modal):
 
 class _JevModal(discord.ui.Modal):
     def __init__(self):
-        super().__init__(title="Configure Jev reaction spotter")
+        super().__init__(title="Configure TypeSafe Jev")
         current = _jev_config()
         current_mode = "off" if not current.enabled else ("shadow" if current.shadow_mode else "on")
-        self.base_url = discord.ui.InputText(
-            label="OpenAI-compatible base URL",
-            required=True,
-            value=current.base_url,
-            placeholder="https://api.example.com/v1",
-        )
-        self.model = discord.ui.InputText(
-            label="Model name",
-            required=True,
-            value=current.model,
-            placeholder="gpt-4o-mini / fast cheap model",
-        )
         self.api_key = discord.ui.InputText(
-            label="API key (leave blank to keep saved key)",
+            label="TypeSafe API key (blank keeps saved key)",
             style=discord.InputTextStyle.long,
             required=not bool(current.api_key),
+        )
+        self.model = discord.ui.InputText(
+            label="Jev model",
+            required=True,
+            value=current.model,
+            placeholder=JEV_DEFAULT_MODEL,
         )
         self.mode = discord.ui.InputText(
             label="Mode: on, shadow (log only), or off",
@@ -1334,7 +1330,13 @@ class _JevModal(discord.ui.Modal):
             value=str(current.daily_call_limit),
             placeholder=str(DEFAULT_DAILY_CALL_LIMIT),
         )
-        for item in (self.base_url, self.model, self.api_key, self.mode, self.daily_limit):
+        self.base_url = discord.ui.InputText(
+            label="TypeSafe base URL",
+            required=False,
+            value=current.base_url,
+            placeholder=JEV_DEFAULT_BASE_URL,
+        )
+        for item in (self.api_key, self.model, self.mode, self.daily_limit, self.base_url):
             self.add_item(item)
 
     async def callback(self, interaction: discord.Interaction):
@@ -1344,8 +1346,8 @@ class _JevModal(discord.ui.Modal):
                 "mode must be `on`, `shadow`, or `off`.", ephemeral=True
             )
             return
-        store.set_setting("jev_base_url", self.base_url.value.strip().rstrip("/"))
-        store.set_setting("jev_model", self.model.value.strip())
+        store.set_setting("jev_base_url", (self.base_url.value.strip() or JEV_DEFAULT_BASE_URL).rstrip("/"))
+        store.set_setting("jev_model", self.model.value.strip() or JEV_DEFAULT_MODEL)
         key_val = self.api_key.value.strip()
         if key_val:
             store.set_setting("jev_api_key", key_val)
@@ -1960,7 +1962,7 @@ def setup(bot: discord.Bot) -> None:
                 f"jev: {jev_mode} ({jev_cfg.model}, {jev_stats['calls']}/{jev_cfg.daily_call_limit} calls 24h: "
                 f"{jev_stats['candidates']} flagged, {jev_stats['reacted']} reacted, {jev_stats['vetoed']} vetoed)"
             )
-        elif jev_cfg.base_url or jev_cfg.model or jev_cfg.api_key:
+        elif jev_cfg.api_key:
             jev_line = "jev: off"
         else:
             jev_line = "jev: not configured"

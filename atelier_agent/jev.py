@@ -1,50 +1,87 @@
 import dataclasses
-import json
-import re
 from collections.abc import Sequence
 
 import aiohttp
 
 from .store import StoredMessage
 
+DEFAULT_BASE_URL = "https://api.typesafe.ai"
+DEFAULT_MODEL = "jev-latest"
 DEFAULT_MAX_CHARS_PER_MESSAGE = 180
 DEFAULT_MAX_BATCH_MESSAGES = 10
 DEFAULT_BATCH_WAIT_SECONDS = 20.0
 DEFAULT_MIN_CONFIDENCE = 0.8
+DEFAULT_CLOCK_THRESHOLD = 0.88
+DEFAULT_PICK_CONFIDENCE = 0.6
 DEFAULT_DAILY_CALL_LIMIT = 400
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
-JEV_SYSTEM_PROMPT = """You are Jev, a strict, low-false-positive reaction spotter for Nib in the Atelier friend-group Discord server.
-Your ONLY job is to scan a short batch of recent chat messages and decide if ONE message genuinely stands out enough that Nib might want to leave a Discord reaction on it.
+# Keep all TypeSafe System One question wording in one place so thresholds and criteria are easy to tune.
+STANDOUT_QUESTION = {
+    "type": "noul",
+    "instructions": (
+        "Does at least one message in `messages` clearly stand out enough to merit a Discord reaction "
+        "in a friend-group chat?"
+    ),
+    "criteria": {
+        "true": (
+            "At least one message is genuinely hilarious, absurd, a sharp comeback or roast, "
+            "or a real win, shipped work, or milestone."
+        ),
+        "false": (
+            "Routine chatter, greetings, normal questions, status updates, links without a punchline, "
+            "or mid-thought fragments."
+        ),
+    },
+}
 
-Default to skipping. 90%+ of batches should return {"react": false}.
-Do NOT trigger on routine chatter, greetings, normal questions, status updates, links without punchlines, or mid-thought fragments.
-
-Only trigger when a message clearly fits one of these:
-- sob (😭): genuinely hilarious, absurd, unhinged, or devastating punchline
-- checkmark (✅): a real win, shipped work, confirmed milestone, or satisfying resolution
-- clock (⏰): truly top-tier funny, cunty, or someone getting "clocked" (extra-high bar; Atelier's starboard)
-- other: a standout moment where a single reaction clearly adds to the moment
-
-Nib will review your pick with full context and can turn down false alarms, so only nominate the single strongest message if it truly clears the bar.
-
-Reply with ONLY a single JSON object and no other text:
-- If nothing clearly clears the bar: {"react": false}
-- If one message clearly clears the bar: {"react": true, "message_id": "<exact id from batch>", "hint": "<sob|checkmark|clock|short emoji hint>", "reason": "<under 12 words>", "confidence": 0.0-1.0}
-Never invent a message_id that is not in the batch."""
+CATEGORY_QUESTIONS = {
+    "sob": {
+        "type": "noul",
+        "instructions": (
+            "Is a message in `messages` genuinely hilarious, absurd, unhinged, or a devastating punchline?"
+        ),
+        "criteria": {
+            "true": "Laugh-out-loud funny, unhinged, or a sharp comedic punchline.",
+            "false": "Mild banter, ordinary conversation, or polite amusement.",
+        },
+    },
+    "checkmark": {
+        "type": "noul",
+        "instructions": (
+            "Does a message in `messages` announce or confirm a real win, shipped project, fix, or milestone?"
+        ),
+        "criteria": {
+            "true": "Shipping work, finishing a tough task, landing a win, or confirming something worked.",
+            "false": "Casual plans, work-in-progress chatter, or routine acknowledgements like 'ok' or 'thanks'.",
+        },
+    },
+    "clock": {
+        "type": "noul",
+        "instructions": (
+            "Is a message in `messages` truly top-tier funny, cunty, or someone getting 'clocked' "
+            "(an all-timer roast, read, or comeback worth a server hall-of-fame starboard)?"
+        ),
+        "criteria": {
+            "true": "Hall-of-fame level funny, iconic cunty delivery, or brutally accurate callout/comeback.",
+            "false": "Regular jokes, light teasing, or anything merely decent rather than standout.",
+        },
+    },
+}
 
 
 @dataclasses.dataclass(frozen=True)
 class JevConfig:
     enabled: bool = False
-    base_url: str = ""
+    base_url: str = DEFAULT_BASE_URL
     api_key: str = ""
-    model: str = ""
+    model: str = DEFAULT_MODEL
     shadow_mode: bool = False
     max_chars_per_message: int = DEFAULT_MAX_CHARS_PER_MESSAGE
     max_batch_messages: int = DEFAULT_MAX_BATCH_MESSAGES
     batch_wait_seconds: float = DEFAULT_BATCH_WAIT_SECONDS
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
+    clock_threshold: float = DEFAULT_CLOCK_THRESHOLD
     daily_call_limit: int = DEFAULT_DAILY_CALL_LIMIT
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
 
@@ -80,99 +117,134 @@ def truncate_message(content: str, max_chars: int = DEFAULT_MAX_CHARS_PER_MESSAG
     return collapsed[: max_chars - 1].rstrip() + "…"
 
 
-def format_batch(
+def build_systemone_request(
     messages: Sequence[StoredMessage],
     *,
+    model: str = DEFAULT_MODEL,
     channel_name: str = "general",
     profiles: dict[int, tuple[str, str]] | None = None,
     max_chars: int = DEFAULT_MAX_CHARS_PER_MESSAGE,
     max_messages: int = DEFAULT_MAX_BATCH_MESSAGES,
-) -> tuple[str, set[int]]:
+) -> tuple[dict | None, dict[str, int]]:
+    """Build a TypeSafe System One request payload and a map of stable message keys (m1..mK) to Discord IDs."""
     window = list(messages)[-max_messages:] if max_messages > 0 else []
-    lines: list[str] = []
-    valid_ids: set[int] = set()
+    state_messages: dict[str, dict[str, str]] = {}
+    key_to_id: dict[str, int] = {}
+    pick_criteria: dict[str, str] = {}
+
     for msg in window:
         text = truncate_message(msg.content, max_chars)
         if not text:
             continue
+        key = f"m{len(state_messages) + 1}"
         speaker = msg.author_name
         if profiles and msg.author_id in profiles:
             speaker = profiles[msg.author_id][0] or speaker
-        lines.append(f"[msg:{msg.id}] {speaker}: {text}")
-        valid_ids.add(msg.id)
-    if not lines:
-        return "", set()
-    header = f"Channel: #{channel_name}\nRecent messages:"
-    return header + "\n" + "\n".join(lines), valid_ids
+        state_messages[key] = {"author": speaker, "text": text}
+        key_to_id[key] = msg.id
+        pick_criteria[key] = f"{speaker}: {truncate_message(text, 80)}"
+
+    if not state_messages:
+        return None, {}
+
+    questions: dict[str, dict] = {
+        "has_standout": STANDOUT_QUESTION,
+        **CATEGORY_QUESTIONS,
+    }
+    if len(state_messages) > 1:
+        questions["pick"] = {
+            "type": "choice",
+            "instructions": "Which single message in `messages` stands out the most for a reaction?",
+            "criteria": pick_criteria,
+        }
+
+    payload = {
+        "model": model,
+        "state": {
+            "channel": f"#{channel_name}",
+            "messages": state_messages,
+        },
+        "questions": questions,
+    }
+    return payload, key_to_id
 
 
-def _extract_json_object(raw: str) -> dict | None:
-    text = (raw or "").strip()
-    if not text:
-        return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        text = fenced.group(1).strip()
+def _noul_value(answers: dict, key: str) -> float:
+    item = answers.get(key)
+    if not isinstance(item, dict):
+        return 0.0
     try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            parsed = json.loads(text[start : end + 1])
-            return parsed if isinstance(parsed, dict) else None
-        except json.JSONDecodeError:
-            return None
-    return None
+        val = float(item.get("noul", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+    return val if 0.0 <= val <= 1.0 else 0.0
 
 
-def parse_jev_response(
-    raw: str,
-    valid_message_ids: set[int],
+def decide_from_answers(
+    answers: dict,
+    key_to_id: dict[str, int],
     *,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    clock_threshold: float = DEFAULT_CLOCK_THRESHOLD,
+    pick_confidence: float = DEFAULT_PICK_CONFIDENCE,
 ) -> JevCandidate | None:
-    data = _extract_json_object(raw)
-    if not data or not data.get("react"):
+    """Apply our decision truth table to Jev's typed System One answers."""
+    if not isinstance(answers, dict) or not key_to_id:
         return None
-    raw_id = data.get("message_id")
-    if isinstance(raw_id, bool) or raw_id is None:
+
+    standout = _noul_value(answers, "has_standout")
+    if standout < min_confidence:
         return None
-    if isinstance(raw_id, str):
-        cleaned_id = raw_id.strip().removeprefix("msg:").strip()
-        if not cleaned_id.isdigit():
-            return None
-        message_id = int(cleaned_id)
-    elif isinstance(raw_id, int):
-        message_id = raw_id
+
+    sob = _noul_value(answers, "sob")
+    checkmark = _noul_value(answers, "checkmark")
+    clock = _noul_value(answers, "clock")
+
+    scored: list[tuple[float, str, str]] = []
+    if clock >= clock_threshold:
+        scored.append((clock, "clock", f"clock={clock:.2f}, standout={standout:.2f}"))
+    if sob >= min_confidence:
+        scored.append((sob, "sob", f"sob={sob:.2f}, standout={standout:.2f}"))
+    if checkmark >= min_confidence:
+        scored.append((checkmark, "checkmark", f"checkmark={checkmark:.2f}, standout={standout:.2f}"))
+    if not scored:
+        return None
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top_score, hint, reason = scored[0]
+
+    if len(key_to_id) == 1:
+        target_id = next(iter(key_to_id.values()))
     else:
-        return None
-    if message_id not in valid_message_ids:
-        return None
-    try:
-        confidence = float(data.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        return None
-    if confidence < min_confidence or confidence > 1.0:
-        return None
-    hint = " ".join(str(data.get("hint") or "").split())[:40]
-    reason = " ".join(str(data.get("reason") or "").split())[:120]
+        pick = answers.get("pick")
+        if not isinstance(pick, dict):
+            return None
+        choice = pick.get("choice")
+        if not isinstance(choice, str) or choice not in key_to_id:
+            return None
+        try:
+            p_conf = float(pick.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            return None
+        if p_conf < pick_confidence:
+            return None
+        target_id = key_to_id[choice]
+
     return JevCandidate(
-        message_id=message_id,
+        message_id=target_id,
         hint=hint,
         reason=reason,
-        confidence=confidence,
+        confidence=round(min(standout, top_score), 4),
     )
 
 
-def _completions_url(base_url: str) -> str:
+def _systemone_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
-    if cleaned.endswith("/chat/completions"):
+    if cleaned.endswith("/v1/systemone"):
         return cleaned
-    return f"{cleaned}/chat/completions"
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/systemone"
+    return f"{cleaned}/v1/systemone"
 
 
 async def evaluate_batch(
@@ -185,50 +257,31 @@ async def evaluate_batch(
 ) -> JevResult:
     if not config.configured:
         return JevResult()
-    user_prompt, valid_ids = format_batch(
+    payload, key_to_id = build_systemone_request(
         messages,
+        model=config.model,
         channel_name=channel_name,
         profiles=profiles,
         max_chars=config.max_chars_per_message,
         max_messages=config.max_batch_messages,
     )
-    if not user_prompt or not valid_ids:
+    if payload is None or not key_to_id:
         return JevResult()
 
-    url = _completions_url(config.base_url)
+    url = _systemone_url(config.base_url)
     headers = {
         "Authorization": f"Bearer {config.api_key}",
         "Content-Type": "application/json",
     }
-    base_payload = {
-        "model": config.model,
-        "messages": [
-            {"role": "system", "content": JEV_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        "max_tokens": 120,
-        "temperature": 0.2,
-    }
-
     timeout = aiohttp.ClientTimeout(total=config.timeout_seconds)
     owns_session = session is None
     client = session or aiohttp.ClientSession(timeout=timeout)
     try:
-        payload = {**base_payload, "response_format": {"type": "json_object"}}
         async with client.post(url, headers=headers, json=payload, timeout=timeout) as resp:
-            if resp.status == 400:
-                async with client.post(
-                    url, headers=headers, json=base_payload, timeout=timeout
-                ) as retry_resp:
-                    if retry_resp.status >= 400:
-                        body = (await retry_resp.text())[:200]
-                        return JevResult(error=f"http {retry_resp.status}: {body}")
-                    body_json = await retry_resp.json(content_type=None)
-            elif resp.status >= 400:
+            if resp.status >= 400:
                 body = (await resp.text())[:200]
                 return JevResult(error=f"http {resp.status}: {body}")
-            else:
-                body_json = await resp.json(content_type=None)
+            body_json = await resp.json(content_type=None)
     except Exception as exc:
         return JevResult(error=f"{type(exc).__name__}: {exc}"[:200])
     finally:
@@ -239,35 +292,25 @@ async def evaluate_batch(
         return JevResult(error="unexpected non-object response")
 
     usage = body_json.get("usage") if isinstance(body_json.get("usage"), dict) else {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
+    input_tokens = int(usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
 
-    choices = body_json.get("choices")
-    if not isinstance(choices, list) or not choices:
+    answers = body_json.get("answers")
+    if not isinstance(answers, dict):
         return JevResult(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            error="missing choices",
-        )
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    message_obj = first.get("message") if isinstance(first.get("message"), dict) else {}
-    content = message_obj.get("content")
-    if isinstance(content, list):
-        content = "".join(
-            part.get("text", "") for part in content if isinstance(part, dict)
-        )
-    if not isinstance(content, str):
-        return JevResult(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            error="missing message content",
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            error="missing answers",
         )
 
-    candidate = parse_jev_response(
-        content, valid_ids, min_confidence=config.min_confidence
+    candidate = decide_from_answers(
+        answers,
+        key_to_id,
+        min_confidence=config.min_confidence,
+        clock_threshold=config.clock_threshold,
     )
     return JevResult(
         candidate=candidate,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
+        prompt_tokens=input_tokens,
+        completion_tokens=output_tokens,
     )
