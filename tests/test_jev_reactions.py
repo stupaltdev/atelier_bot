@@ -89,10 +89,10 @@ class JevSystemOnePayloadAndDecisionTests(unittest.TestCase):
             )
         )
 
-        # Standout alone (>= 0.60) passes to Nib with generic "react" hint even if sob/checkmark/clock are low.
+        # Standout alone (>= 0.70) passes to Nib with generic "react" hint even if sob/checkmark/clock are low.
         generic_cand = jev.decide_from_answers(
             {
-                "has_standout": {"type": "noul", "noul": 0.66},
+                "has_standout": {"type": "noul", "noul": 0.78},
                 "sob": {"type": "noul", "noul": 0.2},
                 "checkmark": {"type": "noul", "noul": 0.1},
                 "clock": {"type": "noul", "noul": 0.1},
@@ -103,7 +103,7 @@ class JevSystemOnePayloadAndDecisionTests(unittest.TestCase):
         self.assertIsNotNone(generic_cand)
         self.assertEqual(generic_cand.message_id, 1002)
         self.assertEqual(generic_cand.hint, "react")
-        self.assertAlmostEqual(generic_cand.confidence, 0.66)
+        self.assertAlmostEqual(generic_cand.confidence, 0.78)
 
         # Clock hint requires the extra-high clock_threshold (0.80); below that it falls back to generic react.
         sub_clock = jev.decide_from_answers(
