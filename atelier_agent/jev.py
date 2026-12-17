@@ -9,10 +9,10 @@ DEFAULT_BASE_URL = "https://api.typesafe.ai"
 DEFAULT_MODEL = "jev-latest"
 DEFAULT_MAX_CHARS_PER_MESSAGE = 180
 DEFAULT_MAX_BATCH_MESSAGES = 10
-DEFAULT_BATCH_WAIT_SECONDS = 20.0
-DEFAULT_MIN_CONFIDENCE = 0.8
-DEFAULT_CLOCK_THRESHOLD = 0.88
-DEFAULT_PICK_CONFIDENCE = 0.6
+DEFAULT_BATCH_WAIT_SECONDS = 8.0
+DEFAULT_MIN_CONFIDENCE = 0.6
+DEFAULT_CLOCK_THRESHOLD = 0.8
+DEFAULT_PICK_CONFIDENCE = 0.5
 DEFAULT_DAILY_CALL_LIMIT = 400
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
@@ -207,11 +207,15 @@ def decide_from_answers(
         scored.append((sob, "sob", f"sob={sob:.2f}, standout={standout:.2f}"))
     if checkmark >= min_confidence:
         scored.append((checkmark, "checkmark", f"checkmark={checkmark:.2f}, standout={standout:.2f}"))
-    if not scored:
-        return None
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    top_score, hint, reason = scored[0]
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_score, hint, reason = scored[0]
+        confidence = round(min(standout, top_score), 4)
+    else:
+        hint = "react"
+        reason = f"standout={standout:.2f}"
+        confidence = round(standout, 4)
 
     if len(key_to_id) == 1:
         target_id = next(iter(key_to_id.values()))
@@ -234,7 +238,7 @@ def decide_from_answers(
         message_id=target_id,
         hint=hint,
         reason=reason,
-        confidence=round(min(standout, top_score), 4),
+        confidence=confidence,
     )
 
 
