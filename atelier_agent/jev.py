@@ -9,10 +9,10 @@ DEFAULT_BASE_URL = "https://api.typesafe.ai"
 DEFAULT_MODEL = "jev-latest"
 DEFAULT_MAX_CHARS_PER_MESSAGE = 180
 DEFAULT_MAX_BATCH_MESSAGES = 10
-DEFAULT_BATCH_WAIT_SECONDS = 20.0
-DEFAULT_MIN_CONFIDENCE = 0.8
-DEFAULT_CLOCK_THRESHOLD = 0.88
-DEFAULT_PICK_CONFIDENCE = 0.6
+DEFAULT_BATCH_WAIT_SECONDS = 8.0
+DEFAULT_MIN_CONFIDENCE = 0.7
+DEFAULT_CLOCK_THRESHOLD = 0.8
+DEFAULT_PICK_CONFIDENCE = 0.5
 DEFAULT_DAILY_CALL_LIMIT = 400
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
@@ -20,17 +20,17 @@ DEFAULT_TIMEOUT_SECONDS = 15.0
 STANDOUT_QUESTION = {
     "type": "noul",
     "instructions": (
-        "Does at least one message in `messages` clearly stand out enough to merit a Discord reaction "
-        "in a friend-group chat?"
+        "Does at least one message in `messages` clearly stand out enough to deserve an emoji reaction "
+        "in a friend-group Discord chat?"
     ),
     "criteria": {
         "true": (
-            "At least one message is genuinely hilarious, absurd, a sharp comeback or roast, "
-            "or a real win, shipped work, or milestone."
+            "A message that is funny, a self-own, absurd, a sharp roast or comeback, a real win or shipped milestone, "
+            "or a playful prompt directly inviting people to react."
         ),
         "false": (
-            "Routine chatter, greetings, normal questions, status updates, links without a punchline, "
-            "or mid-thought fragments."
+            "Routine chatter, greetings, normal questions, status updates, plain links, "
+            "mild banter, or short acknowledgements like 'ok' or 'brb'."
         ),
     },
 }
@@ -38,12 +38,10 @@ STANDOUT_QUESTION = {
 CATEGORY_QUESTIONS = {
     "sob": {
         "type": "noul",
-        "instructions": (
-            "Is a message in `messages` genuinely hilarious, absurd, unhinged, or a devastating punchline?"
-        ),
+        "instructions": "Is a message in `messages` funny, absurd, a relatable self-own, or a good punchline (😭 reaction)?",
         "criteria": {
-            "true": "Laugh-out-loud funny, unhinged, or a sharp comedic punchline.",
-            "false": "Mild banter, ordinary conversation, or polite amusement.",
+            "true": "Genuinely funny joke, absurd story, relatable fail/self-own, or sharp punchline.",
+            "false": "Normal conversation, dry updates, or mild banter.",
         },
     },
     "checkmark": {
@@ -59,12 +57,12 @@ CATEGORY_QUESTIONS = {
     "clock": {
         "type": "noul",
         "instructions": (
-            "Is a message in `messages` truly top-tier funny, cunty, or someone getting 'clocked' "
-            "(an all-timer roast, read, or comeback worth a server hall-of-fame starboard)?"
+            "Is a message in `messages` a sharp roast, witty read, cunty delivery, or someone getting 'clocked' "
+            "that stands out above regular jokes (⏰ reaction)?"
         ),
         "criteria": {
-            "true": "Hall-of-fame level funny, iconic cunty delivery, or brutally accurate callout/comeback.",
-            "false": "Regular jokes, light teasing, or anything merely decent rather than standout.",
+            "true": "Sharp roast, witty comeback, sassy/cunty read, or brutally accurate callout of someone.",
+            "false": "Regular jokes, self-deprecating humor, mild teasing, or routine chat.",
         },
     },
 }
@@ -207,11 +205,15 @@ def decide_from_answers(
         scored.append((sob, "sob", f"sob={sob:.2f}, standout={standout:.2f}"))
     if checkmark >= min_confidence:
         scored.append((checkmark, "checkmark", f"checkmark={checkmark:.2f}, standout={standout:.2f}"))
-    if not scored:
-        return None
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    top_score, hint, reason = scored[0]
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_score, hint, reason = scored[0]
+        confidence = round(min(standout, top_score), 4)
+    else:
+        hint = "react"
+        reason = f"standout={standout:.2f}"
+        confidence = round(standout, 4)
 
     if len(key_to_id) == 1:
         target_id = next(iter(key_to_id.values()))
@@ -234,7 +236,7 @@ def decide_from_answers(
         message_id=target_id,
         hint=hint,
         reason=reason,
-        confidence=round(min(standout, top_score), 4),
+        confidence=confidence,
     )
 
 

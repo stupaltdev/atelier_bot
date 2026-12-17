@@ -89,19 +89,35 @@ class JevSystemOnePayloadAndDecisionTests(unittest.TestCase):
             )
         )
 
-        # Clock requires the extra-high clock_threshold (0.88).
-        self.assertIsNone(
-            jev.decide_from_answers(
-                {
-                    "has_standout": {"type": "noul", "noul": 0.9},
-                    "sob": {"type": "noul", "noul": 0.5},
-                    "checkmark": {"type": "noul", "noul": 0.1},
-                    "clock": {"type": "noul", "noul": 0.84},
-                    "pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
-                },
-                key_to_id,
-            )
+        # Standout alone (>= 0.70) passes to Nib with generic "react" hint even if sob/checkmark/clock are low.
+        generic_cand = jev.decide_from_answers(
+            {
+                "has_standout": {"type": "noul", "noul": 0.78},
+                "sob": {"type": "noul", "noul": 0.2},
+                "checkmark": {"type": "noul", "noul": 0.1},
+                "clock": {"type": "noul", "noul": 0.1},
+                "pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
+            },
+            key_to_id,
         )
+        self.assertIsNotNone(generic_cand)
+        self.assertEqual(generic_cand.message_id, 1002)
+        self.assertEqual(generic_cand.hint, "react")
+        self.assertAlmostEqual(generic_cand.confidence, 0.78)
+
+        # Clock hint requires the extra-high clock_threshold (0.80); below that it falls back to generic react.
+        sub_clock = jev.decide_from_answers(
+            {
+                "has_standout": {"type": "noul", "noul": 0.9},
+                "sob": {"type": "noul", "noul": 0.5},
+                "checkmark": {"type": "noul", "noul": 0.1},
+                "clock": {"type": "noul", "noul": 0.75},
+                "pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
+            },
+            key_to_id,
+        )
+        self.assertIsNotNone(sub_clock)
+        self.assertEqual(sub_clock.hint, "react")
 
         # Clear clock hit picks m2.
         cand = jev.decide_from_answers(
